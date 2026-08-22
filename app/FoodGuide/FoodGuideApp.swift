@@ -13,7 +13,11 @@ struct FoodGuideApp: App {
 
     var body: some Scene {
         WindowGroup {
-            AppView(store: store)
+            if ProcessInfo.processInfo.arguments.contains("-AuthBoundaryPrototype") {
+                AuthBoundaryPrototypeView()
+            } else {
+                AppView(store: store)
+            }
         }
     }
 }

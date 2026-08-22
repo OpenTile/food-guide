@@ -3,6 +3,7 @@ import { createApp } from "./app.ts";
 import { loadConfig } from "./config.ts";
 import { migrate } from "./db/migrator.ts";
 import { PostgresEntryStore } from "./db/postgres-entry-store.ts";
+import { createPrototypeAuthKitRouter } from "./prototype-authkit/prototype-authkit-router.ts";
 
 const config = loadConfig();
 const sql = new SQL(config.databaseUrl);
@@ -19,5 +20,6 @@ export default {
   fetch: createApp({
     bearerToken: config.bearerToken,
     entryStore: new PostgresEntryStore(sql),
+    prototypeAuthKitRouter: createPrototypeAuthKitRouter(),
   }).fetch,
 };

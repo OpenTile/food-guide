@@ -21,6 +21,7 @@
     "typescript": "^5"
   },
   "dependencies": {
+    "@workos-inc/node": "10.10.0",
     "hono": "4.12.32"
   }
 }
