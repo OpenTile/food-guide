@@ -177,6 +177,9 @@ function associatedDomainsDocument() {
         },
       ],
     },
+    webcredentials: {
+      apps: [applicationId],
+    },
   };
 }
 

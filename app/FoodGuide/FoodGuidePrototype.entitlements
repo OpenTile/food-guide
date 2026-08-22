@@ -5,6 +5,7 @@
 	<key>com.apple.developer.associated-domains</key>
 	<array>
 		<string>applinks:food-guide-staging.up.railway.app?mode=developer</string>
+		<string>webcredentials:food-guide-staging.up.railway.app?mode=developer</string>
 	</array>
 </dict>
 </plist>

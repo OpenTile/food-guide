@@ -145,6 +145,11 @@
 				TargetAttributes = {
 					755A8D5F301FC32800A6581A = {
 						CreatedOnToolsVersion = 27.0;
+						SystemCapabilities = {
+							com.apple.SafariKeychain = {
+								enabled = 1;
+							};
+						};
 					};
 					755A8D6C301FC32900A6581A = {
 						CreatedOnToolsVersion = 27.0;
