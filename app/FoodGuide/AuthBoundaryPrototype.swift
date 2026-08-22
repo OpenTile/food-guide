@@ -100,7 +100,7 @@ struct AuthBoundaryPrototypeView: View {
                     evidenceRow("Access token changed", evidence.accessTokenChanged.answer)
                     evidenceRow("Refresh token rotated", evidence.refreshTokenRotated.answer)
                     evidenceRow(
-                        "Bun received bearer header",
+                        "Bun received iOS bearer header",
                         evidence.authorizationHeaderReceived.answer
                     )
                     evidenceRow("Local session cleared", evidence.localSessionCleared.answer)
@@ -566,10 +566,16 @@ private final class AuthenticationBrowser: NSObject,
 
     @MainActor
     func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor {
-        UIApplication.shared.connectedScenes
+        let windowScene = UIApplication.shared.connectedScenes
             .compactMap { $0 as? UIWindowScene }
-            .flatMap(\.windows)
-            .first(where: \.isKeyWindow) ?? ASPresentationAnchor()
+            .first!
+        if let keyWindow = windowScene.windows.first(where: \.isKeyWindow) {
+            return keyWindow
+        }
+        if #available(iOS 26.0, *) {
+            return ASPresentationAnchor(windowScene: windowScene)
+        }
+        return ASPresentationAnchor()
     }
 }
 
