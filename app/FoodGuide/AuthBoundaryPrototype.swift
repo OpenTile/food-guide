@@ -152,9 +152,6 @@ private final class AuthBoundaryPrototypeModel {
 
     private let browser = AuthenticationBrowser()
     private let publicClient = PublicClient(clientID: prototypeClientID)
-    private let refreshClient = WorkOSClient(
-        configuration: Configuration(apiKey: "", clientID: prototypeClientID)
-    )
 
     func signIn() async {
         await perform("Opening AuthKit Hosted UI…") {
@@ -248,9 +245,7 @@ private final class AuthBoundaryPrototypeModel {
 
     private func refreshNatively() async throws -> PrototypeEvidence {
         let old = try PrototypeTokenStore.load()
-        let authentication = try await refreshClient.userManagement.authenticateWithRefreshToken(
-            refreshToken: old.refreshToken
-        )
+        let authentication = try await refreshPublicClient(refreshToken: old.refreshToken)
         let remoteEvidence = try await nativeBearerEvidence(authentication.accessToken)
         try PrototypeTokenStore.save(
             accessToken: authentication.accessToken,
@@ -265,6 +260,29 @@ private final class AuthBoundaryPrototypeModel {
             refreshTokenRotated: authentication.refreshToken != old.refreshToken,
             authorizationHeaderReceived: remoteEvidence.authorizationHeaderReceived
         )
+    }
+
+    private func refreshPublicClient(refreshToken: String) async throws -> NativeRefreshResponse {
+        let endpoint = URL(string: "https://api.workos.com/user_management/authenticate")!
+        var request = URLRequest(url: endpoint)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue(UUID().uuidString, forHTTPHeaderField: "Idempotency-Key")
+        request.httpBody = try JSONEncoder().encode(
+            NativeRefreshRequest(
+                clientId: prototypeClientID,
+                refreshToken: refreshToken
+            )
+        )
+
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard let http = response as? HTTPURLResponse,
+            (200..<300).contains(http.statusCode)
+        else {
+            throw PrototypeError.serverRejectedRequest
+        }
+        return try JSONDecoder().decode(NativeRefreshResponse.self, from: data)
     }
 
     private func refreshThroughBun() async throws -> PrototypeEvidence {
@@ -444,6 +462,28 @@ private struct NativeEvidenceResponse: Decodable {
     let authorizationHeaderReceived: Bool
 
     var jwt: JwtEvidence { JwtEvidence(alg: alg, aud: aud, clientId: clientId) }
+}
+
+private struct NativeRefreshRequest: Encodable {
+    let grantType = "refresh_token"
+    let clientId: String
+    let refreshToken: String
+
+    private enum CodingKeys: String, CodingKey {
+        case grantType = "grant_type"
+        case clientId = "client_id"
+        case refreshToken = "refresh_token"
+    }
+}
+
+private struct NativeRefreshResponse: Decodable {
+    let accessToken: String
+    let refreshToken: String
+
+    private enum CodingKeys: String, CodingKey {
+        case accessToken = "access_token"
+        case refreshToken = "refresh_token"
+    }
 }
 
 private struct BunEvidenceResponse: Decodable {
