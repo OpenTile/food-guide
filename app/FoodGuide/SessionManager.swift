@@ -333,6 +333,7 @@ actor SessionManager {
 
     private var currentStatus: AuthenticationStatus {
         if isPendingLogout { return .pendingLogout }
+        if pendingPersistence != nil { return .secureStorageFailure }
         return credentials == nil ? .signedOut : .authenticated
     }
 }

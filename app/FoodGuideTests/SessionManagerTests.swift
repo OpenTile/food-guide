@@ -312,6 +312,66 @@ struct SessionManagerTests {
     }
 
     @Test
+    func concurrentRefreshCallersSharePersistenceFailure() async throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let stored = try #require(
+            SessionCredentialRecord(
+                accessToken: "stored-access-secret",
+                refreshToken: "stored-refresh-secret"
+            )
+        )
+        let replacement = try #require(
+            SessionCredentialRecord(
+                accessToken: "replacement-access-secret",
+                refreshToken: "replacement-refresh-secret"
+            )
+        )
+        let gate = RefreshGate()
+        let persistenceAttempts = Mutex(0)
+        let manager = SessionManager(
+            installation: InstallationClient(prepare: {}),
+            store: sessionStore(
+                replaceCredentials: { _ in
+                    let attempt = persistenceAttempts.withLock {
+                        $0 += 1
+                        return $0
+                    }
+                    if attempt > 1 {
+                        throw TestFailure.secureStorage
+                    }
+                }
+            ),
+            workOS: workOS(
+                refresh: { _, _ in
+                    await gate.run()
+                    return replacement
+                }
+            ),
+            now: { now },
+            decodeAccessToken: { _ in
+                AccessTokenMetadata(
+                    expiration: now.addingTimeInterval(120),
+                    sessionID: "session-secret"
+                )
+            }
+        )
+        _ = await manager.establish(stored)
+
+        let first = Task { await manager.refresh() }
+        await gate.waitUntilStarted()
+        let second = Task { await manager.refresh() }
+        await Task.yield()
+        await Task.yield()
+        await gate.open()
+
+        let firstStatus = await first.value
+        let secondStatus = await second.value
+        expectNoDifference(firstStatus, AuthenticationStatus.secureStorageFailure)
+        expectNoDifference(secondStatus, AuthenticationStatus.secureStorageFailure)
+        expectNoDifference(persistenceAttempts.withLock { $0 }, 2)
+    }
+
+    @Test
     func logoutPersistsPendingIdentifierBeforeDeletingCredentials() async throws {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         let credentials = try #require(
