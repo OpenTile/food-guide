@@ -1,14 +1,24 @@
 # Food Guide
 
-A personal food log. One person records what they ate as free text and reads back what they
-recorded for the current day. The system stores what it is told and interprets none of it.
+A personal food log. Each User records what they ate as free text and reads back their own
+Entries for the current day. The system stores what it is told and interprets none of it.
 
 ## Language
 
 **Entry**:
-A single free-text record of one eating occasion, belonging to the one user of the system.
+A single free-text record of one eating occasion, belonging to exactly one User for its lifetime.
 Its text is stored verbatim and is never parsed, categorised, or scored.
 _Avoid_: meal, item, record, log entry, diary entry
+
+**User**:
+A person with a private food log. Each User can access only their own Entries and remains the
+same User if their means of authentication changes.
+_Avoid_: account, member, owner
+
+**Authentication Identity**:
+An external identity bound to exactly one User for authentication. It never owns Entries, and
+replacing it does not change the User.
+_Avoid_: account, login, owner
 
 **Eating Occasion**:
 One continuous act of eating, regardless of how many foods it involved. Two eggs, toast
