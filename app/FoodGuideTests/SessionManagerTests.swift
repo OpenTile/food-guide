@@ -74,6 +74,9 @@ struct SessionManagerTests {
         ) async throws -> SessionCredentialRecord = { _, _ in
             throw WorkOSSessionError.configuration
         },
+        logout: @escaping @Sendable (PendingLogout) async throws -> Void = { _ in
+            throw WorkOSSessionError.configuration
+        },
         refresh: @escaping @Sendable (String, UUID) async throws -> SessionCredentialRecord = {
             _, _ in throw WorkOSSessionError.configuration
         }
@@ -81,7 +84,7 @@ struct SessionManagerTests {
         WorkOSSessionClient(
             createAuthorizationRequest: createAuthorizationRequest,
             exchangeAuthorizationCode: exchangeAuthorizationCode,
-            logout: { _ in throw WorkOSSessionError.configuration },
+            logout: logout,
             refresh: refresh
         )
     }
@@ -747,6 +750,7 @@ struct SessionManagerTests {
             )
         )
         let events = Mutex<[String]>([])
+        let exchangedOriginalMaterial = Mutex(false)
         let manager = SessionManager(
             installation: InstallationClient(prepare: {}),
             store: sessionStore(
@@ -761,7 +765,13 @@ struct SessionManagerTests {
                         authorizationURL,
                         URL(string: "https://api.workos.com/user_management/authorize")
                     )
-                    #expect(callbackMatcher.matches(callbackURL))
+                    #expect(
+                        callbackMatcher.matches(
+                            URL(
+                                string: "https://food-guide-staging.example.com/auth/callback"
+                            )!
+                        )
+                    )
                     events.withLock { $0.append("browser") }
                     return callbackURL
                 }
@@ -780,8 +790,10 @@ struct SessionManagerTests {
                     )
                 },
                 exchangeAuthorizationCode: { code, verifier in
-                    expectNoDifference(code, "authorization-secret")
-                    expectNoDifference(verifier, "verifier-secret")
+                    exchangedOriginalMaterial.withLock {
+                        $0 = code == "authorization-secret"
+                            && verifier == "verifier-secret"
+                    }
                     events.withLock { $0.append("exchange") }
                     return credentials
                 }
@@ -801,6 +813,7 @@ struct SessionManagerTests {
         let result = await client.signIn()
 
         expectNoDifference(result, AuthenticationSignInResult.authenticated)
+        #expect(exchangedOriginalMaterial.withLock { $0 })
         expectNoDifference(events.withLock { $0 }, ["browser", "exchange", "persist"])
     }
 
@@ -853,24 +866,58 @@ struct SessionManagerTests {
         expectNoDifference(exchangeCalls.withLock { $0 }, 0)
     }
 
-    @Test(
-        arguments: [
-            "http://food-guide-staging.example.com/auth/callback?code=code&state=state",
-            "https://other.example.com/auth/callback?code=code&state=state",
-            "https://food-guide-staging.example.com:8443/auth/callback?code=code&state=state",
-            "https://food-guide-staging.example.com/auth/other?code=code&state=state",
-            "https://food-guide-staging.example.com/auth/callback?state=state",
-            "https://food-guide-staging.example.com/auth/callback?code=code",
-            "https://food-guide-staging.example.com/auth/callback?code=&state=state",
-            "https://food-guide-staging.example.com/auth/callback?code=code&state=other",
-            "https://food-guide-staging.example.com/auth/callback?code=one&code=two&state=state",
-            "https://food-guide-staging.example.com/auth/callback?code=code&state=one&state=two",
-            "https://food-guide-staging.example.com/auth/callback?error=access_denied&state=state",
-            "https://food-guide-staging.example.com/auth/callback?code=code&state=state#fragment",
-        ]
-    )
-    func signInRejectsMalformedOrMismatchedCallback(_ callback: String) async throws {
-        let callbackURL = try #require(URL(string: callback))
+    private enum InvalidCallback: CaseIterable, Sendable {
+        case wrongScheme
+        case wrongHost
+        case wrongPort
+        case wrongPath
+        case missingCode
+        case missingState
+        case emptyCode
+        case wrongState
+        case duplicateCode
+        case duplicateState
+        case duplicateExtraParameter
+        case providerError
+        case fragment
+
+        var pathAndQuery: String {
+            switch self {
+            case .wrongScheme:
+                return "http://food-guide-staging.example.com/auth/callback?code=code&state=state"
+            case .wrongHost:
+                return "https://other.example.com/auth/callback?code=code&state=state"
+            case .wrongPort:
+                return "https://food-guide-staging.example.com:8443/auth/callback?code=code&state=state"
+            case .wrongPath:
+                return "https://food-guide-staging.example.com/auth/other?code=code&state=state"
+            case .missingCode:
+                return "https://food-guide-staging.example.com/auth/callback?state=state"
+            case .missingState:
+                return "https://food-guide-staging.example.com/auth/callback?code=code"
+            case .emptyCode:
+                return "https://food-guide-staging.example.com/auth/callback?code=&state=state"
+            case .wrongState:
+                return "https://food-guide-staging.example.com/auth/callback?code=code&state=other"
+            case .duplicateCode:
+                return "https://food-guide-staging.example.com/auth/callback?code=one&code=two&state=state"
+            case .duplicateState:
+                return "https://food-guide-staging.example.com/auth/callback?code=code&state=one&state=two"
+            case .duplicateExtraParameter:
+                return "https://food-guide-staging.example.com/auth/callback?code=code&state=state&extra=one&extra=two"
+            case .providerError:
+                return "https://food-guide-staging.example.com/auth/callback?error=access_denied&state=state"
+            case .fragment:
+                return "https://food-guide-staging.example.com/auth/callback?code=code&state=state#fragment"
+            }
+        }
+    }
+
+    @Test(arguments: InvalidCallback.allCases)
+    private func signInRejectsMalformedOrMismatchedCallback(
+        _ callback: InvalidCallback
+    ) async throws {
+        let callbackURL = try #require(URL(string: callback.pathAndQuery))
         let matcher = AuthenticationSessionCallbackMatcher(
             expectedURL: try #require(
                 URL(string: "https://food-guide-staging.example.com/auth/callback")
@@ -920,6 +967,7 @@ struct SessionManagerTests {
         )
         let matcher = AuthenticationSessionCallbackMatcher(expectedURL: callbackBase)
         let browserCalls = Mutex(0)
+        let exchangedFreshMaterial = Mutex(false)
         let requestCalls = Mutex(0)
         let credentials = try #require(
             SessionCredentialRecord(
@@ -965,8 +1013,9 @@ struct SessionManagerTests {
                     )
                 },
                 exchangeAuthorizationCode: { code, verifier in
-                    expectNoDifference(code, "authorization-secret")
-                    expectNoDifference(verifier, "verifier-2")
+                    exchangedFreshMaterial.withLock {
+                        $0 = code == "authorization-secret" && verifier == "verifier-2"
+                    }
                     return credentials
                 }
             ),
@@ -989,6 +1038,7 @@ struct SessionManagerTests {
         expectNoDifference(authenticated, AuthenticationSignInResult.authenticated)
         expectNoDifference(requestCalls.withLock { $0 }, 2)
         expectNoDifference(browserCalls.withLock { $0 }, 2)
+        #expect(exchangedFreshMaterial.withLock { $0 })
     }
 
     @Test
@@ -1426,12 +1476,18 @@ struct SessionManagerTests {
         )
         let pendingLogouts = Mutex<[PendingLogout]>([])
         let events = Mutex<[String]>([])
+        let storedPendingLogout = Mutex<PendingLogout?>(nil)
         let manager = SessionManager(
             installation: InstallationClient(prepare: {}),
             store: sessionStore(
                 deleteCredentials: {
                     events.withLock { $0.append("delete-credentials") }
                 },
+                deletePendingLogout: {
+                    events.withLock { $0.append("delete-pending-logout") }
+                    storedPendingLogout.withLock { $0 = nil }
+                },
+                loadPendingLogout: { storedPendingLogout.withLock { $0 } },
                 replaceCredentials: { _ in
                     events.withLock { $0.append("persist-credentials") }
                     throw TestFailure.secureStorage
@@ -1439,6 +1495,7 @@ struct SessionManagerTests {
                 replacePendingLogout: { pendingLogout in
                     events.withLock { $0.append("persist-pending-logout") }
                     pendingLogouts.withLock { $0.append(pendingLogout) }
+                    storedPendingLogout.withLock { $0 = pendingLogout }
                 }
             ),
             browser: AuthenticationBrowserClient(
@@ -1457,7 +1514,10 @@ struct SessionManagerTests {
                         state: "state-secret"
                     )
                 },
-                exchangeAuthorizationCode: { _, _ in credentials }
+                exchangeAuthorizationCode: { _, _ in credentials },
+                logout: { _ in
+                    events.withLock { $0.append("provider-logout") }
+                }
             ),
             now: { now },
             decodeAccessToken: { _ in
@@ -1476,11 +1536,104 @@ struct SessionManagerTests {
         expectNoDifference(signInResult, AuthenticationSignInResult.failed)
         expectNoDifference(
             events.withLock { $0 },
-            ["persist-credentials", "persist-pending-logout", "delete-credentials"]
+            [
+                "persist-credentials",
+                "persist-pending-logout",
+                "delete-credentials",
+                "provider-logout",
+                "delete-pending-logout",
+            ]
         )
         expectNoDifference(
             pendingLogouts.withLock { $0 },
             [PendingLogout(sessionID: "new-session-secret")]
+        )
+        #expect(storedPendingLogout.withLock { $0 } == nil)
+    }
+
+    @Test
+    func failedPendingMarkerWriteStillAttemptsSignInCleanup() async throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let callbackBase = try #require(
+            URL(string: "https://food-guide-staging.example.com/auth/callback")
+        )
+        let callbackURL = try #require(
+            URL(
+                string: callbackBase.absoluteString
+                    + "?code=authorization-secret&state=state-secret"
+            )
+        )
+        let credentials = try #require(
+            SessionCredentialRecord(
+                accessToken: "access-secret",
+                refreshToken: "refresh-secret"
+            )
+        )
+        let events = Mutex<[String]>([])
+        let manager = SessionManager(
+            installation: InstallationClient(prepare: {}),
+            store: sessionStore(
+                deleteCredentials: {
+                    events.withLock { $0.append("delete-credentials") }
+                },
+                deletePendingLogout: {
+                    events.withLock { $0.append("delete-pending-logout") }
+                },
+                replaceCredentials: { _ in
+                    events.withLock { $0.append("persist-credentials") }
+                    throw TestFailure.secureStorage
+                },
+                replacePendingLogout: { _ in
+                    events.withLock { $0.append("persist-pending-logout") }
+                    throw TestFailure.secureStorage
+                }
+            ),
+            browser: AuthenticationBrowserClient(
+                authenticate: { _, _ in callbackURL }
+            ),
+            workOS: workOS(
+                createAuthorizationRequest: {
+                    WorkOSAuthorizationRequest(
+                        authorizationURL: try #require(
+                            URL(
+                                string: "https://api.workos.com/user_management/authorize"
+                            )
+                        ),
+                        callbackMatcher: AuthenticationSessionCallbackMatcher(
+                            expectedURL: callbackBase
+                        ),
+                        codeVerifier: "verifier-secret",
+                        state: "state-secret"
+                    )
+                },
+                exchangeAuthorizationCode: { _, _ in credentials },
+                logout: { _ in
+                    events.withLock { $0.append("provider-logout") }
+                }
+            ),
+            now: { now },
+            decodeAccessToken: { _ in
+                AccessTokenMetadata(
+                    expiration: now.addingTimeInterval(120),
+                    sessionID: "new-session-secret"
+                )
+            }
+        )
+        let client = AuthenticationClient.sessionManager(manager)
+        _ = await client.restore()
+
+        let result = await client.signIn()
+
+        expectNoDifference(result, AuthenticationSignInResult.failed)
+        expectNoDifference(
+            events.withLock { $0 },
+            [
+                "persist-credentials",
+                "persist-pending-logout",
+                "delete-credentials",
+                "provider-logout",
+                "delete-pending-logout",
+            ]
         )
     }
 }

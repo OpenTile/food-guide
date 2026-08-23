@@ -152,6 +152,7 @@ actor SessionManager {
     private var nextRefreshID = 0
     private var nextRestorationID = 0
     private var state = LifecycleState.unrestored
+    private var unpersistedPendingLogout: PendingLogout?
 
     init(
         installation: InstallationClient,
@@ -191,6 +192,10 @@ actor SessionManager {
     }
 
     private func performRestoration() async -> AuthenticationStatus {
+        if unpersistedPendingLogout != nil {
+            return await finishUnpersistedPendingLogout()
+        }
+
         switch state {
         case .terminalCleanup:
             return finishTerminalCleanup()
@@ -263,13 +268,13 @@ actor SessionManager {
             state = .credentials(credentials)
             return .authenticated
         } catch {
+            let pendingLogout = PendingLogout(sessionID: metadata.sessionID)
             do {
-                try store.replacePendingLogout(
-                    PendingLogout(sessionID: metadata.sessionID)
-                )
+                try store.replacePendingLogout(pendingLogout)
                 state = .pendingLogoutNeedsCredentialDeletion
                 _ = finishPendingLogoutCredentialDeletion()
             } catch {
+                unpersistedPendingLogout = pendingLogout
                 state = .secureStorageFailure
             }
             return .secureStorageFailure
@@ -297,7 +302,28 @@ actor SessionManager {
             )
             guard case .signingIn = state else { return .failed }
             let status = establish(credentials)
-            return status == .authenticated ? .authenticated : .failed
+            if status == .authenticated {
+                return .authenticated
+            }
+            if status == .secureStorageFailure {
+                switch state {
+                case .pendingLogoutNeedsCredentialDeletion, .pendingLogoutReady:
+                    let cleanupStatus = await finishPendingLogout()
+                    return cleanupStatus == .signedOut ? .failed : .unavailable
+                case .credentials, .pendingPersistence, .restoring, .secureStorageFailure,
+                     .signedOut, .signingIn, .terminalCleanup, .unrestored:
+                    if unpersistedPendingLogout != nil {
+                        let cleanupStatus = await finishUnpersistedPendingLogout()
+                        return cleanupStatus == .signedOut ? .failed : .unavailable
+                    }
+                    return .unavailable
+                }
+            }
+            if status == .pendingLogout {
+                return .unavailable
+            }
+            resetSignInIfNeeded()
+            return .failed
         } catch is CancellationError {
             resetSignInIfNeeded()
             return .cancelled
@@ -504,6 +530,63 @@ actor SessionManager {
         }
     }
 
+    private func finishPendingLogout() async -> AuthenticationStatus {
+        if case .pendingLogoutNeedsCredentialDeletion = state {
+            guard finishPendingLogoutCredentialDeletion() == .pendingLogout else {
+                return .secureStorageFailure
+            }
+        }
+        guard case .pendingLogoutReady = state else { return currentStatus }
+
+        let pendingLogout: PendingLogout
+        do {
+            guard let storedPendingLogout = try store.loadPendingLogout() else {
+                state = .secureStorageFailure
+                return .secureStorageFailure
+            }
+            pendingLogout = storedPendingLogout
+        } catch {
+            state = .secureStorageFailure
+            return .secureStorageFailure
+        }
+
+        return await completeRemoteLogout(pendingLogout)
+    }
+
+    private func finishUnpersistedPendingLogout() async -> AuthenticationStatus {
+        guard let pendingLogout = unpersistedPendingLogout else {
+            return .secureStorageFailure
+        }
+
+        do {
+            try store.deleteCredentials()
+        } catch {
+            return .secureStorageFailure
+        }
+
+        return await completeRemoteLogout(pendingLogout)
+    }
+
+    private func completeRemoteLogout(
+        _ pendingLogout: PendingLogout
+    ) async -> AuthenticationStatus {
+        do {
+            try await workOS.logout(pendingLogout)
+        } catch {
+            return .pendingLogout
+        }
+
+        do {
+            try store.deletePendingLogout()
+            unpersistedPendingLogout = nil
+            state = .signedOut
+            return .signedOut
+        } catch {
+            state = .secureStorageFailure
+            return .secureStorageFailure
+        }
+    }
+
     private func finishTerminalCleanup() -> AuthenticationStatus {
         state = .terminalCleanup
         do {
@@ -531,6 +614,7 @@ actor SessionManager {
                 url: callbackURL,
                 resolvingAgainstBaseURL: false
             )?.queryItems,
+            Set(queryItems.map(\.name)).count == queryItems.count,
             queryItems.contains(where: { $0.name == "error" }) == false,
             let code = singleQueryValue(named: "code", in: queryItems),
             let state = singleQueryValue(named: "state", in: queryItems),

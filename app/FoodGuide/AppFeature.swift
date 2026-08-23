@@ -9,6 +9,7 @@ struct AppFeature {
             case main
             case onboarding
             case signedOut
+            case unavailable
         }
 
         var entries = EntriesFeature.State()
@@ -54,9 +55,11 @@ struct AppFeature {
                     state.screen = .main
                 case .restoring:
                     state.screen = .launching
-                case .configurationFailure, .pendingLogout, .secureStorageFailure, .signedOut,
-                     .temporarilyUnavailable:
+                case .signedOut:
                     state.screen = .signedOut
+                case .configurationFailure, .pendingLogout, .secureStorageFailure,
+                     .temporarilyUnavailable:
+                    state.screen = .unavailable
                 }
                 return .none
 
@@ -96,6 +99,9 @@ struct AppFeature {
                 case .failed:
                     state.errorMessage = "Could not sign in. Try again."
                     state.screen = .signedOut
+                case .unavailable:
+                    state.errorMessage = "Could not sign in. Try again."
+                    state.screen = .unavailable
                 }
                 return .none
 

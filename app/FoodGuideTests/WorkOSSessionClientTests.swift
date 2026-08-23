@@ -31,7 +31,10 @@ struct WorkOSSessionClientTests {
         let capture = Capture<URL>()
         let client = WorkOSSessionClient.live(
             configuration: configuration,
-            openLogoutURL: { await capture.record($0) }
+            openLogoutURL: {
+                await capture.record($0)
+                return configuration.callbackURL
+            }
         )
 
         try await client.logout(
@@ -58,6 +61,30 @@ struct WorkOSSessionClientTests {
                 ),
             ]
         )
+    }
+
+    @Test
+    func logoutRejectsAnInexactCallback() async throws {
+        let configuration = try WorkOSConfiguration(
+            clientID: "client_test",
+            callbackURL: "https://food-guide-staging.example.com/auth/callback",
+            issuerURL: "https://api.workos.com",
+            jwksURL: "https://api.workos.com/sso/jwks/client_test"
+        )
+        let client = WorkOSSessionClient.live(
+            configuration: configuration,
+            openLogoutURL: { _ in
+                try #require(
+                    URL(
+                        string: "https://food-guide-staging.example.com/auth/callback#unexpected"
+                    )
+                )
+            }
+        )
+
+        await #expect(throws: WorkOSSessionError.configuration) {
+            try await client.logout(PendingLogout(sessionID: "session-secret"))
+        }
     }
 
     @Test

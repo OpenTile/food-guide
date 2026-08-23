@@ -183,6 +183,27 @@ struct AppFeatureTests {
         }
     }
 
+    @Test(
+        arguments: [
+            AuthenticationStatus.temporarilyUnavailable,
+            .configurationFailure,
+            .secureStorageFailure,
+            .pendingLogout,
+        ]
+    )
+    func restorationFailureDoesNotOfferSignIn(_ status: AuthenticationStatus) async {
+        let store = TestStore(initialState: AppFeature.State()) {
+            AppFeature()
+        } withDependencies: {
+            $0[AuthenticationClient.self].restore = { status }
+        }
+
+        await store.send(.task)
+        await store.receive(\.authenticationRestored) {
+            $0.screen = .unavailable
+        }
+    }
+
     @Test
     func cancelledSignInReturnsSilentlyToSignedOut() async {
         var state = AppFeature.State()
@@ -217,6 +238,26 @@ struct AppFeatureTests {
         await store.receive(\.signInFinished) {
             $0.errorMessage = "Could not sign in. Try again."
             $0.isSigningIn = false
+        }
+    }
+
+    @Test
+    func blockedSignInShowsFailureWithoutOfferingAnotherAttempt() async {
+        var state = AppFeature.State()
+        state.screen = .signedOut
+        let store = TestStore(initialState: state) {
+            AppFeature()
+        } withDependencies: {
+            $0[AuthenticationClient.self].signIn = { .unavailable }
+        }
+
+        await store.send(.signInButtonTapped) {
+            $0.isSigningIn = true
+        }
+        await store.receive(\.signInFinished) {
+            $0.errorMessage = "Could not sign in. Try again."
+            $0.isSigningIn = false
+            $0.screen = .unavailable
         }
     }
 }

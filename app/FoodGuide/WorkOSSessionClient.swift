@@ -38,7 +38,7 @@ nonisolated struct WorkOSSessionClient {
 
 extension WorkOSSessionClient {
     typealias DataForRequest = @Sendable (URLRequest) async throws -> (Data, URLResponse)
-    typealias OpenLogoutURL = @Sendable (URL) async throws -> Void
+    typealias OpenLogoutURL = @Sendable (URL) async throws -> URL
 
     nonisolated static func live(
         configuration: WorkOSConfiguration,
@@ -104,7 +104,10 @@ extension WorkOSSessionClient {
                     throw WorkOSSessionError.configuration
                 }
                 do {
-                    try await openLogoutURL(url)
+                    let callbackURL = try await openLogoutURL(url)
+                    guard callbackURL == configuration.callbackURL else {
+                        throw WorkOSSessionError.configuration
+                    }
                 } catch is CancellationError {
                     throw CancellationError()
                 } catch let error as WorkOSSessionError {

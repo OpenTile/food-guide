@@ -20,11 +20,30 @@ struct AppView: View {
 
             case .signedOut:
                 signedOut
+
+            case .unavailable:
+                unavailable
             }
         }
         .task {
             await store.send(.task).finish()
         }
+    }
+
+    private var unavailable: some View {
+        VStack(spacing: 16) {
+            Image(systemName: "exclamationmark.triangle")
+                .font(.system(size: 44))
+                .foregroundStyle(.secondary)
+
+            Text("Food Guide is unavailable")
+                .font(.title2.bold())
+
+            Text(store.errorMessage ?? "Try again later.")
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+        }
+        .padding()
     }
 
     private var signedOut: some View {

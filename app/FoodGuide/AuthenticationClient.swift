@@ -15,6 +15,7 @@ nonisolated enum AuthenticationSignInResult: Equatable, Sendable {
     case authenticated
     case cancelled
     case failed
+    case unavailable
 }
 
 /// The feature-facing interface for the native authentication session.
@@ -29,11 +30,21 @@ nonisolated struct AuthenticationClient {
 extension AuthenticationClient: DependencyKey {
     static var liveValue: Self {
         #if DEBUG
+        let browser = AuthenticationBrowserClient.live
+        let configuration = AppConfiguration.stagingWorkOS
         let manager = SessionManager(
             installation: InstallationClient.liveValue,
             store: SessionStoreClient.liveValue,
-            browser: .live,
-            workOS: .live(configuration: AppConfiguration.stagingWorkOS)
+            browser: browser,
+            workOS: .live(
+                configuration: configuration,
+                openLogoutURL: { url in
+                    try await browser.authenticate(
+                        url,
+                        configuration.authenticationSessionCallbackMatcher
+                    )
+                }
+            )
         )
         return .sessionManager(manager)
         #else
