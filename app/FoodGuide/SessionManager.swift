@@ -131,6 +131,7 @@ actor SessionManager {
     private var credentialGeneration = 0
     private var inFlightRefresh: InFlightRefresh?
     private var isPendingLogout = false
+    private var needsCredentialDeletion = false
     private var nextRefreshID = 0
     private var pendingPersistence: SessionCredentialRecord?
 
@@ -151,6 +152,18 @@ actor SessionManager {
     }
 
     func restore() async -> AuthenticationStatus {
+        if needsCredentialDeletion {
+            return finishTerminalCleanup()
+        }
+        if pendingPersistence != nil {
+            return await refresh()
+        }
+        credentialGeneration += 1
+        inFlightRefresh?.task.cancel()
+        inFlightRefresh = nil
+        credentials = nil
+        isPendingLogout = false
+
         let storedCredentials: SessionCredentialRecord?
         do {
             try installation.prepare()
@@ -184,6 +197,7 @@ actor SessionManager {
             return .configurationFailure
         }
         guard !isPendingLogout else { return .pendingLogout }
+        guard !needsCredentialDeletion else { return .secureStorageFailure }
 
         credentialGeneration += 1
         inFlightRefresh?.task.cancel()
@@ -210,6 +224,9 @@ actor SessionManager {
 
     func refresh() async -> AuthenticationStatus {
         guard !isPendingLogout else { return .pendingLogout }
+        if needsCredentialDeletion {
+            return finishTerminalCleanup()
+        }
         if let pendingPersistence {
             do {
                 try store.replaceCredentials(pendingPersistence)
@@ -269,6 +286,9 @@ actor SessionManager {
                 return .secureStorageFailure
             }
         } catch let error as WorkOSSessionError {
+            guard credentialGeneration == refresh.generation else {
+                return currentStatus
+            }
             if inFlightRefresh?.id == refresh.id {
                 inFlightRefresh = nil
             }
@@ -276,19 +296,18 @@ actor SessionManager {
             case .configuration:
                 return .configurationFailure
             case .invalidGrant:
-                do {
-                    try store.deleteCredentials()
-                    self.credentials = nil
-                    pendingPersistence = nil
-                    credentialGeneration += 1
-                    return .signedOut
-                } catch {
-                    return .secureStorageFailure
-                }
+                self.credentials = nil
+                pendingPersistence = nil
+                needsCredentialDeletion = true
+                credentialGeneration += 1
+                return finishTerminalCleanup()
             case .temporarilyUnavailable:
                 return .temporarilyUnavailable
             }
         } catch {
+            guard credentialGeneration == refresh.generation else {
+                return currentStatus
+            }
             if inFlightRefresh?.id == refresh.id {
                 inFlightRefresh = nil
             }
@@ -297,6 +316,9 @@ actor SessionManager {
     }
 
     func beginLogout() -> AuthenticationStatus {
+        if needsCredentialDeletion {
+            return finishTerminalCleanup()
+        }
         credentialGeneration += 1
         inFlightRefresh?.task.cancel()
         inFlightRefresh = nil
@@ -333,8 +355,21 @@ actor SessionManager {
 
     private var currentStatus: AuthenticationStatus {
         if isPendingLogout { return .pendingLogout }
+        if needsCredentialDeletion { return .secureStorageFailure }
         if pendingPersistence != nil { return .secureStorageFailure }
         return credentials == nil ? .signedOut : .authenticated
+    }
+
+    private func finishTerminalCleanup() -> AuthenticationStatus {
+        credentials = nil
+        pendingPersistence = nil
+        do {
+            try store.deleteCredentials()
+            needsCredentialDeletion = false
+            return .signedOut
+        } catch {
+            return .secureStorageFailure
+        }
     }
 }
 

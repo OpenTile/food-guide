@@ -4,31 +4,36 @@ import Testing
 @testable import FoodGuide
 
 struct WorkOSSessionClientTests {
-    private actor RequestCapture {
-        private var request: URLRequest?
+    private actor Capture<Value: Sendable> {
+        private var capturedValue: Value?
 
-        func record(_ request: URLRequest) {
-            self.request = request
+        func record(_ value: Value) {
+            capturedValue = value
         }
 
-        func value() -> URLRequest? {
-            request
+        func value() -> Value? {
+            capturedValue
         }
     }
 
     @Test
-    func constructsLogoutURLFromOnlySessionAndReturnCallback() throws {
+    func opensLogoutInsideProviderAdapterWithOnlySessionAndReturnCallback() async throws {
         let configuration = try WorkOSConfiguration(
             clientID: "client_test",
             callbackURL: "https://food-guide-staging.example.com/auth/callback",
             issuerURL: "https://api.workos.com",
             jwksURL: "https://api.workos.com/sso/jwks/client_test"
         )
-        let client = WorkOSSessionClient.live(configuration: configuration)
+        let capture = Capture<URL>()
+        let client = WorkOSSessionClient.live(
+            configuration: configuration,
+            openLogoutURL: { await capture.record($0) }
+        )
 
-        let url = try client.logoutURL(
+        try await client.logout(
             PendingLogout(sessionID: "session-secret")
         )
+        let url = try #require(await capture.value())
         let components = try #require(
             URLComponents(url: url, resolvingAgainstBaseURL: false)
         )
@@ -96,7 +101,7 @@ struct WorkOSSessionClientTests {
             issuerURL: "https://api.workos.com",
             jwksURL: "https://api.workos.com/sso/jwks/client_test"
         )
-        let capture = RequestCapture()
+        let capture = Capture<URLRequest>()
         let client = WorkOSSessionClient.live(
             configuration: configuration,
             dataForRequest: { request in

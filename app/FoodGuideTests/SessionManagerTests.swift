@@ -9,6 +9,11 @@ struct SessionManagerTests {
         case secureStorage
     }
 
+    enum RestorationResult: Sendable {
+        case missingCredentials
+        case secureStorageFailure
+    }
+
     private struct RefreshInvocation: Equatable {
         let idempotencyKey: UUID
         let refreshToken: String
@@ -69,7 +74,7 @@ struct SessionManagerTests {
             exchangeAuthorizationCode: { _, _ in
                 throw WorkOSSessionError.configuration
             },
-            logoutURL: { _ in throw WorkOSSessionError.configuration },
+            logout: { _ in throw WorkOSSessionError.configuration },
             refresh: refresh
         )
     }
@@ -124,6 +129,70 @@ struct SessionManagerTests {
 
         let status = await manager.restore()
         expectNoDifference(status, AuthenticationStatus.authenticated)
+    }
+
+    @Test(
+        arguments: [
+            RestorationResult.missingCredentials,
+            .secureStorageFailure,
+        ]
+    )
+    func repeatedRestorationDiscardsPreviouslyAuthenticatedCredentials(
+        result: RestorationResult
+    ) async throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let credentials = try #require(
+            SessionCredentialRecord(
+                accessToken: "access-secret",
+                refreshToken: "refresh-secret"
+            )
+        )
+        let replacement = try #require(
+            SessionCredentialRecord(
+                accessToken: "replacement-access-secret",
+                refreshToken: "replacement-refresh-secret"
+            )
+        )
+        let providerCalls = Mutex(0)
+        let manager = SessionManager(
+            installation: InstallationClient(prepare: {}),
+            store: sessionStore(
+                loadCredentials: {
+                    switch result {
+                    case .missingCredentials:
+                        return nil
+                    case .secureStorageFailure:
+                        throw TestFailure.secureStorage
+                    }
+                }
+            ),
+            workOS: workOS(
+                refresh: { _, _ in
+                    providerCalls.withLock { $0 += 1 }
+                    return replacement
+                }
+            ),
+            now: { now },
+            decodeAccessToken: { _ in
+                AccessTokenMetadata(
+                    expiration: now.addingTimeInterval(120),
+                    sessionID: "session-secret"
+                )
+            }
+        )
+        _ = await manager.establish(credentials)
+
+        let restorationStatus = await manager.restore()
+        let refreshStatus = await manager.refresh()
+
+        switch result {
+        case .missingCredentials:
+            expectNoDifference(restorationStatus, AuthenticationStatus.signedOut)
+        case .secureStorageFailure:
+            expectNoDifference(restorationStatus, AuthenticationStatus.secureStorageFailure)
+        }
+        expectNoDifference(refreshStatus, AuthenticationStatus.signedOut)
+        expectNoDifference(providerCalls.withLock { $0 }, 0)
     }
 
     @Test
@@ -491,6 +560,57 @@ struct SessionManagerTests {
     }
 
     @Test
+    func invalidGrantDeletionFailureBlocksRefreshUntilCleanupSucceeds() async throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let credentials = try #require(
+            SessionCredentialRecord(
+                accessToken: "access-secret",
+                refreshToken: "refresh-secret"
+            )
+        )
+        let deleteAttempts = Mutex(0)
+        let providerCalls = Mutex(0)
+        let manager = SessionManager(
+            installation: InstallationClient(prepare: {}),
+            store: sessionStore(
+                deleteCredentials: {
+                    let attempt = deleteAttempts.withLock {
+                        $0 += 1
+                        return $0
+                    }
+                    if attempt == 1 {
+                        throw TestFailure.secureStorage
+                    }
+                }
+            ),
+            workOS: workOS(
+                refresh: { _, _ in
+                    providerCalls.withLock { $0 += 1 }
+                    throw WorkOSSessionError.invalidGrant
+                }
+            ),
+            now: { now },
+            decodeAccessToken: { _ in
+                AccessTokenMetadata(
+                    expiration: now.addingTimeInterval(120),
+                    sessionID: "session-secret"
+                )
+            }
+        )
+        _ = await manager.establish(credentials)
+
+        let failedCleanupStatus = await manager.refresh()
+        let completedCleanupStatus = await manager.refresh()
+        let signedOutStatus = await manager.refresh()
+
+        expectNoDifference(failedCleanupStatus, AuthenticationStatus.secureStorageFailure)
+        expectNoDifference(completedCleanupStatus, AuthenticationStatus.signedOut)
+        expectNoDifference(signedOutStatus, AuthenticationStatus.signedOut)
+        expectNoDifference(providerCalls.withLock { $0 }, 1)
+        expectNoDifference(deleteAttempts.withLock { $0 }, 2)
+    }
+
+    @Test
     func featureFacingClientRestoresWithoutExposingCredentials() async {
         let manager = SessionManager(
             installation: InstallationClient(prepare: {}),
@@ -667,6 +787,60 @@ struct SessionManagerTests {
 
         expectNoDifference(establishStatus, AuthenticationStatus.authenticated)
         expectNoDifference(refreshStatus, AuthenticationStatus.authenticated)
+        expectNoDifference(writes.withLock { $0 }, [original, established])
+    }
+
+    @Test
+    func refreshFailureArrivingAfterNewSessionCannotDeleteIt() async throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let original = try #require(
+            SessionCredentialRecord(
+                accessToken: "original-access-secret",
+                refreshToken: "original-refresh-secret"
+            )
+        )
+        let established = try #require(
+            SessionCredentialRecord(
+                accessToken: "established-access-secret",
+                refreshToken: "established-refresh-secret"
+            )
+        )
+        let gate = RefreshGate()
+        let deletes = Mutex(0)
+        let writes = Mutex<[SessionCredentialRecord]>([])
+        let manager = SessionManager(
+            installation: InstallationClient(prepare: {}),
+            store: sessionStore(
+                deleteCredentials: { deletes.withLock { $0 += 1 } },
+                replaceCredentials: { credentials in
+                    writes.withLock { $0.append(credentials) }
+                }
+            ),
+            workOS: workOS(
+                refresh: { _, _ in
+                    await gate.run()
+                    throw WorkOSSessionError.invalidGrant
+                }
+            ),
+            now: { now },
+            decodeAccessToken: { _ in
+                AccessTokenMetadata(
+                    expiration: now.addingTimeInterval(120),
+                    sessionID: "session-secret"
+                )
+            }
+        )
+        _ = await manager.establish(original)
+        let refresh = Task { await manager.refresh() }
+        await gate.waitUntilStarted()
+
+        let establishStatus = await manager.establish(established)
+        await gate.open()
+        let refreshStatus = await refresh.value
+
+        expectNoDifference(establishStatus, AuthenticationStatus.authenticated)
+        expectNoDifference(refreshStatus, AuthenticationStatus.authenticated)
+        expectNoDifference(deletes.withLock { $0 }, 0)
         expectNoDifference(writes.withLock { $0 }, [original, established])
     }
 

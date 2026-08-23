@@ -28,7 +28,7 @@ nonisolated struct WorkOSSessionClient {
         _ code: String,
         _ codeVerifier: String
     ) async throws -> SessionCredentialRecord
-    var logoutURL: @Sendable (_ pendingLogout: PendingLogout) throws -> URL
+    var logout: @Sendable (_ pendingLogout: PendingLogout) async throws -> Void
     var refresh: @Sendable (
         _ refreshToken: String,
         _ idempotencyKey: UUID
@@ -37,10 +37,14 @@ nonisolated struct WorkOSSessionClient {
 
 extension WorkOSSessionClient {
     typealias DataForRequest = @Sendable (URLRequest) async throws -> (Data, URLResponse)
+    typealias OpenLogoutURL = @Sendable (URL) async throws -> Void
 
     nonisolated static func live(
         configuration: WorkOSConfiguration,
-        dataForRequest: @escaping DataForRequest = { try await URLSession.shared.data(for: $0) }
+        dataForRequest: @escaping DataForRequest = { try await URLSession.shared.data(for: $0) },
+        openLogoutURL: @escaping OpenLogoutURL = { _ in
+            throw WorkOSSessionError.configuration
+        }
     ) -> Self {
         let publicClient = PublicClient(clientID: configuration.clientID)
         return Self(
@@ -80,7 +84,7 @@ extension WorkOSSessionClient {
                     throw WorkOSSessionError.temporarilyUnavailable
                 }
             },
-            logoutURL: { pendingLogout in
+            logout: { pendingLogout in
                 var components = URLComponents()
                 components.scheme = "https"
                 components.host = "api.workos.com"
@@ -95,7 +99,7 @@ extension WorkOSSessionClient {
                 guard let url = components.url else {
                     throw WorkOSSessionError.configuration
                 }
-                return url
+                try await openLogoutURL(url)
             },
             refresh: { refreshToken, idempotencyKey in
                 do {
@@ -169,7 +173,7 @@ extension WorkOSSessionClient {
         Self(
             createAuthorizationRequest: { throw WorkOSSessionError.configuration },
             exchangeAuthorizationCode: { _, _ in throw WorkOSSessionError.configuration },
-            logoutURL: { _ in throw WorkOSSessionError.configuration },
+            logout: { _ in throw WorkOSSessionError.configuration },
             refresh: { _, _ in throw WorkOSSessionError.configuration }
         )
     }
