@@ -104,6 +104,38 @@ struct SessionManagerTests {
     }
 
     @Test
+    func pendingLogoutRestorationRetriesCredentialDeletionBeforeReturningPending() async {
+        let deletionAttempts = Mutex(0)
+        let store = sessionStore(
+            deleteCredentials: {
+                let attempt = deletionAttempts.withLock {
+                    $0 += 1
+                    return $0
+                }
+                if attempt == 1 {
+                    throw TestFailure.secureStorage
+                }
+            },
+            loadPendingLogout: { PendingLogout(sessionID: "session-secret") }
+        )
+        let firstManager = SessionManager(
+            installation: InstallationClient(prepare: {}),
+            store: store
+        )
+        let relaunchedManager = SessionManager(
+            installation: InstallationClient(prepare: {}),
+            store: store
+        )
+
+        let failedStatus = await firstManager.restore()
+        let recoveredStatus = await relaunchedManager.restore()
+
+        expectNoDifference(failedStatus, AuthenticationStatus.secureStorageFailure)
+        expectNoDifference(recoveredStatus, AuthenticationStatus.pendingLogout)
+        expectNoDifference(deletionAttempts.withLock { $0 }, 2)
+    }
+
+    @Test
     func restoreWithUsableCredentialsIsAuthenticated() async throws {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         let credentials = try #require(
@@ -188,10 +220,11 @@ struct SessionManagerTests {
         switch result {
         case .missingCredentials:
             expectNoDifference(restorationStatus, AuthenticationStatus.signedOut)
+            expectNoDifference(refreshStatus, AuthenticationStatus.signedOut)
         case .secureStorageFailure:
             expectNoDifference(restorationStatus, AuthenticationStatus.secureStorageFailure)
+            expectNoDifference(refreshStatus, AuthenticationStatus.secureStorageFailure)
         }
-        expectNoDifference(refreshStatus, AuthenticationStatus.signedOut)
         expectNoDifference(providerCalls.withLock { $0 }, 0)
     }
 
@@ -378,6 +411,69 @@ struct SessionManagerTests {
         expectNoDifference(firstStatus, AuthenticationStatus.authenticated)
         expectNoDifference(secondStatus, AuthenticationStatus.authenticated)
         expectNoDifference(callCount, 1)
+    }
+
+    @Test
+    func concurrentRestorationCallersShareOneOutcome() async throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let stored = try #require(
+            SessionCredentialRecord(
+                accessToken: "stored-access-secret",
+                refreshToken: "stored-refresh-secret"
+            )
+        )
+        let replacement = try #require(
+            SessionCredentialRecord(
+                accessToken: "replacement-access-secret",
+                refreshToken: "replacement-refresh-secret"
+            )
+        )
+        let gate = RefreshGate()
+        let storageReads = Mutex(0)
+        let manager = SessionManager(
+            installation: InstallationClient(prepare: {}),
+            store: sessionStore(
+                loadCredentials: {
+                    let read = storageReads.withLock {
+                        $0 += 1
+                        return $0
+                    }
+                    guard read == 1 else {
+                        throw TestFailure.secureStorage
+                    }
+                    return stored
+                }
+            ),
+            workOS: workOS(
+                refresh: { _, _ in
+                    await gate.run()
+                    return replacement
+                }
+            ),
+            now: { now },
+            decodeAccessToken: { accessToken in
+                let interval: TimeInterval = accessToken == stored.accessToken ? 60 : 180
+                return AccessTokenMetadata(
+                    expiration: now.addingTimeInterval(interval),
+                    sessionID: "session-secret"
+                )
+            }
+        )
+
+        let first = Task { await manager.restore() }
+        await gate.waitUntilStarted()
+        let second = Task { await manager.restore() }
+        await Task.yield()
+        await Task.yield()
+        await gate.open()
+
+        let firstStatus = await first.value
+        let secondStatus = await second.value
+        let providerCalls = await gate.startedCallCount()
+        expectNoDifference(firstStatus, AuthenticationStatus.authenticated)
+        expectNoDifference(secondStatus, AuthenticationStatus.authenticated)
+        expectNoDifference(storageReads.withLock { $0 }, 1)
+        expectNoDifference(providerCalls, 1)
     }
 
     @Test
@@ -681,6 +777,89 @@ struct SessionManagerTests {
     }
 
     @Test
+    func expiredPendingPersistenceRefreshesAgainBeforePublishing() async throws {
+        let initialNow = Date(timeIntervalSince1970: 1_800_000_000)
+        let clock = Mutex(initialNow)
+        let stored = try #require(
+            SessionCredentialRecord(
+                accessToken: "stored-access-secret",
+                refreshToken: "stored-refresh-secret"
+            )
+        )
+        let replacement = try #require(
+            SessionCredentialRecord(
+                accessToken: "replacement-access-secret",
+                refreshToken: "replacement-refresh-secret"
+            )
+        )
+        let renewed = try #require(
+            SessionCredentialRecord(
+                accessToken: "renewed-access-secret",
+                refreshToken: "renewed-refresh-secret"
+            )
+        )
+        let failedReplacementWrite = Mutex(false)
+        let providerRefreshTokens = Mutex<[String]>([])
+        let writes = Mutex<[SessionCredentialRecord]>([])
+        let manager = SessionManager(
+            installation: InstallationClient(prepare: {}),
+            store: sessionStore(
+                replaceCredentials: { credentials in
+                    writes.withLock { $0.append(credentials) }
+                    if credentials == replacement {
+                        let shouldFail = failedReplacementWrite.withLock {
+                            guard !$0 else { return false }
+                            $0 = true
+                            return true
+                        }
+                        if shouldFail {
+                            throw TestFailure.secureStorage
+                        }
+                    }
+                }
+            ),
+            workOS: workOS(
+                refresh: { refreshToken, _ in
+                    providerRefreshTokens.withLock { $0.append(refreshToken) }
+                    return refreshToken == stored.refreshToken ? replacement : renewed
+                }
+            ),
+            now: { clock.withLock { $0 } },
+            decodeAccessToken: { accessToken in
+                let expiration: Date
+                switch accessToken {
+                case replacement.accessToken:
+                    expiration = initialNow.addingTimeInterval(120)
+                case renewed.accessToken:
+                    expiration = initialNow.addingTimeInterval(600)
+                default:
+                    expiration = initialNow.addingTimeInterval(180)
+                }
+                return AccessTokenMetadata(
+                    expiration: expiration,
+                    sessionID: "session-secret"
+                )
+            }
+        )
+        _ = await manager.establish(stored)
+
+        let failedStatus = await manager.refresh()
+        clock.withLock { $0 = initialNow.addingTimeInterval(180) }
+        let recoveredStatus = await manager.refresh()
+
+        expectNoDifference(failedStatus, AuthenticationStatus.secureStorageFailure)
+        expectNoDifference(recoveredStatus, AuthenticationStatus.authenticated)
+        expectNoDifference(
+            providerRefreshTokens.withLock { $0 },
+            [stored.refreshToken, replacement.refreshToken]
+        )
+        expectNoDifference(
+            writes.withLock { $0 },
+            [stored, replacement, replacement, renewed]
+        )
+    }
+
+    @Test
     func refreshResultArrivingAfterLogoutCannotRestoreCredentials() async throws {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         let stored = try #require(
@@ -860,11 +1039,15 @@ struct SessionManagerTests {
             )
         )
         let pendingLogout = Mutex<PendingLogout?>(nil)
+        let deletionAttempts = Mutex(0)
         let providerCalls = Mutex(0)
         let manager = SessionManager(
             installation: InstallationClient(prepare: {}),
             store: sessionStore(
-                deleteCredentials: { throw TestFailure.secureStorage },
+                deleteCredentials: {
+                    deletionAttempts.withLock { $0 += 1 }
+                    throw TestFailure.secureStorage
+                },
                 loadPendingLogout: { pendingLogout.withLock { $0 } },
                 replacePendingLogout: { pending in
                     pendingLogout.withLock { $0 = pending }
@@ -890,7 +1073,8 @@ struct SessionManagerTests {
         let refreshStatus = await manager.refresh()
 
         expectNoDifference(logoutStatus, AuthenticationStatus.secureStorageFailure)
-        expectNoDifference(refreshStatus, AuthenticationStatus.pendingLogout)
+        expectNoDifference(refreshStatus, AuthenticationStatus.secureStorageFailure)
+        expectNoDifference(deletionAttempts.withLock { $0 }, 2)
         expectNoDifference(providerCalls.withLock { $0 }, 0)
     }
 

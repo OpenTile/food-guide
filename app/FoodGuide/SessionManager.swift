@@ -115,10 +115,27 @@ nonisolated struct InstallationClient {
 actor SessionManager {
     typealias AccessTokenDecoder = @Sendable (String) throws -> AccessTokenMetadata
 
+    private enum LifecycleState {
+        case unrestored
+        case restoring
+        case signedOut
+        case credentials(SessionCredentialRecord)
+        case pendingPersistence(SessionCredentialRecord)
+        case pendingLogoutNeedsCredentialDeletion
+        case pendingLogoutReady
+        case terminalCleanup
+        case secureStorageFailure
+    }
+
     private struct InFlightRefresh {
         let generation: Int
         let id: Int
         let task: Task<SessionCredentialRecord, Error>
+    }
+
+    private struct InFlightRestoration {
+        let id: Int
+        let task: Task<AuthenticationStatus, Never>
     }
 
     private let installation: InstallationClient
@@ -127,13 +144,12 @@ actor SessionManager {
     private let now: @Sendable () -> Date
     private let uuid: @Sendable () -> UUID
     private let decodeAccessToken: AccessTokenDecoder
-    private var credentials: SessionCredentialRecord?
     private var credentialGeneration = 0
     private var inFlightRefresh: InFlightRefresh?
-    private var isPendingLogout = false
-    private var needsCredentialDeletion = false
+    private var inFlightRestoration: InFlightRestoration?
     private var nextRefreshID = 0
-    private var pendingPersistence: SessionCredentialRecord?
+    private var nextRestorationID = 0
+    private var state = LifecycleState.unrestored
 
     init(
         installation: InstallationClient,
@@ -152,34 +168,61 @@ actor SessionManager {
     }
 
     func restore() async -> AuthenticationStatus {
-        if needsCredentialDeletion {
+        if let inFlightRestoration {
+            return await inFlightRestoration.task.value
+        }
+
+        nextRestorationID += 1
+        let id = nextRestorationID
+        let task = Task { @concurrent in
+            await self.performRestoration()
+        }
+        inFlightRestoration = InFlightRestoration(id: id, task: task)
+
+        let status = await task.value
+        if inFlightRestoration?.id == id {
+            inFlightRestoration = nil
+        }
+        return status
+    }
+
+    private func performRestoration() async -> AuthenticationStatus {
+        switch state {
+        case .terminalCleanup:
             return finishTerminalCleanup()
-        }
-        if pendingPersistence != nil {
+        case .pendingPersistence:
             return await refresh()
+        case .pendingLogoutNeedsCredentialDeletion:
+            return finishPendingLogoutCredentialDeletion()
+        case .pendingLogoutReady:
+            return .pendingLogout
+        case .credentials, .restoring, .secureStorageFailure, .signedOut, .unrestored:
+            break
         }
+
         credentialGeneration += 1
         inFlightRefresh?.task.cancel()
         inFlightRefresh = nil
-        credentials = nil
-        isPendingLogout = false
+        state = .restoring
 
         let storedCredentials: SessionCredentialRecord?
         do {
             try installation.prepare()
             if try store.loadPendingLogout() != nil {
-                isPendingLogout = true
-                credentials = nil
-                return .pendingLogout
+                state = .pendingLogoutNeedsCredentialDeletion
+                return finishPendingLogoutCredentialDeletion()
             }
-            isPendingLogout = false
             storedCredentials = try store.loadCredentials()
         } catch {
+            state = .secureStorageFailure
             return .secureStorageFailure
         }
 
-        guard let storedCredentials else { return .signedOut }
-        credentials = storedCredentials
+        guard let storedCredentials else {
+            state = .signedOut
+            return .signedOut
+        }
+        state = .credentials(storedCredentials)
         if
             let metadata = try? decodeAccessToken(storedCredentials.accessToken),
             metadata.expiration.timeIntervalSince(now()) > 60
@@ -196,48 +239,71 @@ actor SessionManager {
         else {
             return .configurationFailure
         }
-        guard !isPendingLogout else { return .pendingLogout }
-        guard !needsCredentialDeletion else { return .secureStorageFailure }
+        switch state {
+        case .pendingLogoutReady:
+            return .pendingLogout
+        case .pendingLogoutNeedsCredentialDeletion, .terminalCleanup:
+            return .secureStorageFailure
+        case .credentials, .pendingPersistence, .restoring, .secureStorageFailure, .signedOut,
+             .unrestored:
+            break
+        }
 
         credentialGeneration += 1
         inFlightRefresh?.task.cancel()
         inFlightRefresh = nil
-        pendingPersistence = nil
 
         do {
             try store.replaceCredentials(credentials)
-            self.credentials = credentials
+            state = .credentials(credentials)
             return .authenticated
         } catch {
-            self.credentials = nil
             do {
                 try store.replacePendingLogout(
                     PendingLogout(sessionID: metadata.sessionID)
                 )
-                isPendingLogout = true
+                state = .pendingLogoutNeedsCredentialDeletion
             } catch {
-                isPendingLogout = false
+                state = .secureStorageFailure
             }
             return .secureStorageFailure
         }
     }
 
     func refresh() async -> AuthenticationStatus {
-        guard !isPendingLogout else { return .pendingLogout }
-        if needsCredentialDeletion {
+        let credentials: SessionCredentialRecord
+        switch state {
+        case .pendingLogoutReady:
+            return .pendingLogout
+        case .pendingLogoutNeedsCredentialDeletion:
+            return finishPendingLogoutCredentialDeletion()
+        case .terminalCleanup:
             return finishTerminalCleanup()
-        }
-        if let pendingPersistence {
+        case let .pendingPersistence(pendingPersistence):
             do {
                 try store.replaceCredentials(pendingPersistence)
-                credentials = pendingPersistence
-                self.pendingPersistence = nil
+                state = .credentials(pendingPersistence)
+                guard
+                    let metadata = try? decodeAccessToken(pendingPersistence.accessToken)
+                else {
+                    return .configurationFailure
+                }
+                guard metadata.expiration.timeIntervalSince(now()) > 60 else {
+                    return await refresh()
+                }
                 return .authenticated
             } catch {
                 return .secureStorageFailure
             }
+        case let .credentials(storedCredentials):
+            credentials = storedCredentials
+        case .restoring, .unrestored:
+            return .restoring
+        case .secureStorageFailure:
+            return .secureStorageFailure
+        case .signedOut:
+            return .signedOut
         }
-        guard let credentials else { return .signedOut }
 
         let refresh: InFlightRefresh
         if let inFlightRefresh {
@@ -266,22 +332,27 @@ actor SessionManager {
                 return currentStatus
             }
             if inFlightRefresh?.id != refresh.id {
-                return self.credentials == replacement ? .authenticated : currentStatus
+                if case let .credentials(currentCredentials) = state,
+                   currentCredentials == replacement
+                {
+                    return .authenticated
+                }
+                return currentStatus
             }
             guard
                 let metadata = try? decodeAccessToken(replacement.accessToken),
-                metadata.expiration > now()
+                metadata.expiration.timeIntervalSince(now()) > 60
             else {
                 inFlightRefresh = nil
                 return .configurationFailure
             }
             do {
                 try store.replaceCredentials(replacement)
-                self.credentials = replacement
+                state = .credentials(replacement)
                 inFlightRefresh = nil
                 return .authenticated
             } catch {
-                pendingPersistence = replacement
+                state = .pendingPersistence(replacement)
                 inFlightRefresh = nil
                 return .secureStorageFailure
             }
@@ -296,9 +367,7 @@ actor SessionManager {
             case .configuration:
                 return .configurationFailure
             case .invalidGrant:
-                self.credentials = nil
-                pendingPersistence = nil
-                needsCredentialDeletion = true
+                state = .terminalCleanup
                 credentialGeneration += 1
                 return finishTerminalCleanup()
             case .temporarilyUnavailable:
@@ -316,56 +385,93 @@ actor SessionManager {
     }
 
     func beginLogout() -> AuthenticationStatus {
-        if needsCredentialDeletion {
+        switch state {
+        case .terminalCleanup:
             return finishTerminalCleanup()
+        case .pendingLogoutNeedsCredentialDeletion:
+            return finishPendingLogoutCredentialDeletion()
+        case .pendingLogoutReady:
+            return .pendingLogout
+        case .credentials, .pendingPersistence, .restoring, .secureStorageFailure, .signedOut,
+             .unrestored:
+            break
         }
+
         credentialGeneration += 1
         inFlightRefresh?.task.cancel()
         inFlightRefresh = nil
-        pendingPersistence = nil
 
         do {
             let existingPendingLogout = try store.loadPendingLogout()
-            if existingPendingLogout == nil {
-                let storedCredentials: SessionCredentialRecord?
-                if let credentials {
-                    storedCredentials = credentials
-                } else {
-                    storedCredentials = try store.loadCredentials()
-                }
-                guard let storedCredentials else { return .signedOut }
-                guard
-                    let metadata = try? decodeAccessToken(storedCredentials.accessToken),
-                    !metadata.sessionID.isEmpty
-                else {
-                    return .configurationFailure
-                }
-                try store.replacePendingLogout(
-                    PendingLogout(sessionID: metadata.sessionID)
-                )
+            if existingPendingLogout != nil {
+                state = .pendingLogoutNeedsCredentialDeletion
+                return finishPendingLogoutCredentialDeletion()
             }
-            isPendingLogout = true
-            credentials = nil
+
+            let storedCredentials = try activeCredentials ?? store.loadCredentials()
+            guard let storedCredentials else {
+                state = .signedOut
+                return .signedOut
+            }
+            guard
+                let metadata = try? decodeAccessToken(storedCredentials.accessToken),
+                !metadata.sessionID.isEmpty
+            else {
+                return .configurationFailure
+            }
+            try store.replacePendingLogout(
+                PendingLogout(sessionID: metadata.sessionID)
+            )
+            state = .pendingLogoutNeedsCredentialDeletion
+            return finishPendingLogoutCredentialDeletion()
+        } catch {
+            state = .secureStorageFailure
+            return .secureStorageFailure
+        }
+    }
+
+    private var activeCredentials: SessionCredentialRecord? {
+        switch state {
+        case let .credentials(credentials), let .pendingPersistence(credentials):
+            return credentials
+        case .pendingLogoutNeedsCredentialDeletion, .pendingLogoutReady, .restoring,
+             .secureStorageFailure, .signedOut, .terminalCleanup, .unrestored:
+            return nil
+        }
+    }
+
+    private var currentStatus: AuthenticationStatus {
+        switch state {
+        case .credentials:
+            return .authenticated
+        case .pendingLogoutReady:
+            return .pendingLogout
+        case .restoring, .unrestored:
+            return .restoring
+        case .signedOut:
+            return .signedOut
+        case .pendingLogoutNeedsCredentialDeletion, .pendingPersistence, .secureStorageFailure,
+             .terminalCleanup:
+            return .secureStorageFailure
+        }
+    }
+
+    private func finishPendingLogoutCredentialDeletion() -> AuthenticationStatus {
+        state = .pendingLogoutNeedsCredentialDeletion
+        do {
             try store.deleteCredentials()
+            state = .pendingLogoutReady
             return .pendingLogout
         } catch {
             return .secureStorageFailure
         }
     }
 
-    private var currentStatus: AuthenticationStatus {
-        if isPendingLogout { return .pendingLogout }
-        if needsCredentialDeletion { return .secureStorageFailure }
-        if pendingPersistence != nil { return .secureStorageFailure }
-        return credentials == nil ? .signedOut : .authenticated
-    }
-
     private func finishTerminalCleanup() -> AuthenticationStatus {
-        credentials = nil
-        pendingPersistence = nil
+        state = .terminalCleanup
         do {
             try store.deleteCredentials()
-            needsCredentialDeletion = false
+            state = .signedOut
             return .signedOut
         } catch {
             return .secureStorageFailure

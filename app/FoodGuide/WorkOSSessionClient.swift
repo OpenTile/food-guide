@@ -99,7 +99,15 @@ extension WorkOSSessionClient {
                 guard let url = components.url else {
                     throw WorkOSSessionError.configuration
                 }
-                try await openLogoutURL(url)
+                do {
+                    try await openLogoutURL(url)
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch let error as WorkOSSessionError {
+                    throw error
+                } catch {
+                    throw WorkOSSessionError.temporarilyUnavailable
+                }
             },
             refresh: { refreshToken, idempotencyKey in
                 do {

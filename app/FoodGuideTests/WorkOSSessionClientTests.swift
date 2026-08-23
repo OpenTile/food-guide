@@ -4,6 +4,10 @@ import Testing
 @testable import FoodGuide
 
 struct WorkOSSessionClientTests {
+    private struct LogoutOpenerFailure: CustomStringConvertible, Error, Sendable {
+        let description: String
+    }
+
     private actor Capture<Value: Sendable> {
         private var capturedValue: Value?
 
@@ -54,6 +58,54 @@ struct WorkOSSessionClientTests {
                 ),
             ]
         )
+    }
+
+    @Test
+    func logoutSanitizesOpenerErrors() async throws {
+        let configuration = try WorkOSConfiguration(
+            clientID: "client_test",
+            callbackURL: "https://food-guide-staging.example.com/auth/callback",
+            issuerURL: "https://api.workos.com",
+            jwksURL: "https://api.workos.com/sso/jwks/client_test"
+        )
+        let client = WorkOSSessionClient.live(
+            configuration: configuration,
+            openLogoutURL: { url in
+                throw LogoutOpenerFailure(description: url.absoluteString)
+            }
+        )
+
+        do {
+            try await client.logout(PendingLogout(sessionID: "session-secret"))
+            Issue.record("Expected a sanitized logout failure")
+        } catch let error as WorkOSSessionError {
+            expectNoDifference(error, WorkOSSessionError.temporarilyUnavailable)
+            #expect(String(reflecting: error).contains("session-secret") == false)
+        } catch {
+            Issue.record("Expected a non-sensitive WorkOSSessionError")
+        }
+    }
+
+    @Test
+    func logoutPreservesCancellation() async throws {
+        let configuration = try WorkOSConfiguration(
+            clientID: "client_test",
+            callbackURL: "https://food-guide-staging.example.com/auth/callback",
+            issuerURL: "https://api.workos.com",
+            jwksURL: "https://api.workos.com/sso/jwks/client_test"
+        )
+        let client = WorkOSSessionClient.live(
+            configuration: configuration,
+            openLogoutURL: { _ in throw CancellationError() }
+        )
+
+        do {
+            try await client.logout(PendingLogout(sessionID: "session-secret"))
+            Issue.record("Expected logout cancellation")
+        } catch is CancellationError {
+        } catch {
+            Issue.record("Expected cancellation to remain cancellation")
+        }
     }
 
     @Test
