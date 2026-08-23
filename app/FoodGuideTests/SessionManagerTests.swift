@@ -41,18 +41,44 @@ struct SessionManagerTests {
         }
     }
 
+    private func sessionStore(
+        deleteCredentials: @escaping @Sendable () throws -> Void = {},
+        deletePendingLogout: @escaping @Sendable () throws -> Void = {},
+        loadCredentials: @escaping @Sendable () throws -> SessionCredentialRecord? = { nil },
+        loadPendingLogout: @escaping @Sendable () throws -> PendingLogout? = { nil },
+        replaceCredentials: @escaping @Sendable (SessionCredentialRecord) throws -> Void = { _ in },
+        replacePendingLogout: @escaping @Sendable (PendingLogout) throws -> Void = { _ in }
+    ) -> SessionStoreClient {
+        SessionStoreClient(
+            deleteCredentials: deleteCredentials,
+            deletePendingLogout: deletePendingLogout,
+            loadCredentials: loadCredentials,
+            loadPendingLogout: loadPendingLogout,
+            replaceCredentials: replaceCredentials,
+            replacePendingLogout: replacePendingLogout
+        )
+    }
+
+    private func workOS(
+        refresh: @escaping @Sendable (String, UUID) async throws -> SessionCredentialRecord = {
+            _, _ in throw WorkOSSessionError.configuration
+        }
+    ) -> WorkOSSessionClient {
+        WorkOSSessionClient(
+            createAuthorizationRequest: { throw WorkOSSessionError.configuration },
+            exchangeAuthorizationCode: { _, _ in
+                throw WorkOSSessionError.configuration
+            },
+            logoutURL: { _ in throw WorkOSSessionError.configuration },
+            refresh: refresh
+        )
+    }
+
     @Test
     func restoreWithoutCredentialsIsSignedOut() async {
         let manager = SessionManager(
             installation: InstallationClient(prepare: {}),
-            store: SessionStoreClient(
-                deleteCredentials: {},
-                deletePendingLogout: {},
-                loadCredentials: { nil },
-                loadPendingLogout: { nil },
-                replaceCredentials: { _ in },
-                replacePendingLogout: { _ in }
-            )
+            store: sessionStore()
         )
 
         let status = await manager.restore()
@@ -63,13 +89,8 @@ struct SessionManagerTests {
     func pendingLogoutBlocksRestorationWithoutExposingItsIdentifier() async {
         let manager = SessionManager(
             installation: InstallationClient(prepare: {}),
-            store: SessionStoreClient(
-                deleteCredentials: {},
-                deletePendingLogout: {},
-                loadCredentials: { nil },
+            store: sessionStore(
                 loadPendingLogout: { PendingLogout(sessionID: "session-secret") },
-                replaceCredentials: { _ in },
-                replacePendingLogout: { _ in }
             )
         )
 
@@ -88,13 +109,8 @@ struct SessionManagerTests {
         )
         let manager = SessionManager(
             installation: InstallationClient(prepare: {}),
-            store: SessionStoreClient(
-                deleteCredentials: {},
-                deletePendingLogout: {},
+            store: sessionStore(
                 loadCredentials: { credentials },
-                loadPendingLogout: { nil },
-                replaceCredentials: { _ in },
-                replacePendingLogout: { _ in }
             ),
             now: { now },
             decodeAccessToken: { accessToken in
@@ -122,15 +138,10 @@ struct SessionManagerTests {
         let writes = Mutex<[SessionCredentialRecord]>([])
         let manager = SessionManager(
             installation: InstallationClient(prepare: {}),
-            store: SessionStoreClient(
-                deleteCredentials: {},
-                deletePendingLogout: {},
-                loadCredentials: { nil },
-                loadPendingLogout: { nil },
+            store: sessionStore(
                 replaceCredentials: { credentials in
                     writes.withLock { $0.append(credentials) }
-                },
-                replacePendingLogout: { _ in }
+                }
             ),
             now: { now },
             decodeAccessToken: { _ in
@@ -194,22 +205,13 @@ struct SessionManagerTests {
         let writes = Mutex<[SessionCredentialRecord]>([])
         let manager = SessionManager(
             installation: InstallationClient(prepare: {}),
-            store: SessionStoreClient(
-                deleteCredentials: {},
-                deletePendingLogout: {},
+            store: sessionStore(
                 loadCredentials: { stored },
-                loadPendingLogout: { nil },
                 replaceCredentials: { credentials in
                     writes.withLock { $0.append(credentials) }
-                },
-                replacePendingLogout: { _ in }
+                }
             ),
-            workOS: WorkOSSessionClient(
-                createAuthorizationRequest: { throw WorkOSSessionError.configuration },
-                exchangeAuthorizationCode: { _, _ in
-                    throw WorkOSSessionError.configuration
-                },
-                logoutURL: { _ in throw WorkOSSessionError.configuration },
+            workOS: workOS(
                 refresh: { refreshToken, key in
                     refreshes.withLock {
                         $0.append(
@@ -275,20 +277,8 @@ struct SessionManagerTests {
         let gate = RefreshGate()
         let manager = SessionManager(
             installation: InstallationClient(prepare: {}),
-            store: SessionStoreClient(
-                deleteCredentials: {},
-                deletePendingLogout: {},
-                loadCredentials: { nil },
-                loadPendingLogout: { nil },
-                replaceCredentials: { _ in },
-                replacePendingLogout: { _ in }
-            ),
-            workOS: WorkOSSessionClient(
-                createAuthorizationRequest: { throw WorkOSSessionError.configuration },
-                exchangeAuthorizationCode: { _, _ in
-                    throw WorkOSSessionError.configuration
-                },
-                logoutURL: { _ in throw WorkOSSessionError.configuration },
+            store: sessionStore(),
+            workOS: workOS(
                 refresh: { _, _ in
                     await gate.run()
                     return replacement
@@ -333,13 +323,10 @@ struct SessionManagerTests {
         let events = Mutex<[String]>([])
         let manager = SessionManager(
             installation: InstallationClient(prepare: {}),
-            store: SessionStoreClient(
+            store: sessionStore(
                 deleteCredentials: {
                     events.withLock { $0.append("delete-credentials") }
                 },
-                deletePendingLogout: {},
-                loadCredentials: { nil },
-                loadPendingLogout: { nil },
                 replaceCredentials: { _ in
                     events.withLock { $0.append("replace-credentials") }
                 },
@@ -373,14 +360,7 @@ struct SessionManagerTests {
             installation: InstallationClient(
                 prepare: { throw TestFailure.secureStorage }
             ),
-            store: SessionStoreClient(
-                deleteCredentials: {},
-                deletePendingLogout: {},
-                loadCredentials: { nil },
-                loadPendingLogout: { nil },
-                replaceCredentials: { _ in },
-                replacePendingLogout: { _ in }
-            )
+            store: sessionStore()
         )
 
         let status = await manager.restore()
@@ -399,20 +379,10 @@ struct SessionManagerTests {
         )
         let manager = SessionManager(
             installation: InstallationClient(prepare: {}),
-            store: SessionStoreClient(
-                deleteCredentials: {},
-                deletePendingLogout: {},
+            store: sessionStore(
                 loadCredentials: { credentials },
-                loadPendingLogout: { nil },
-                replaceCredentials: { _ in },
-                replacePendingLogout: { _ in }
             ),
-            workOS: WorkOSSessionClient(
-                createAuthorizationRequest: { throw WorkOSSessionError.configuration },
-                exchangeAuthorizationCode: { _, _ in
-                    throw WorkOSSessionError.configuration
-                },
-                logoutURL: { _ in throw WorkOSSessionError.configuration },
+            workOS: workOS(
                 refresh: { _, _ in
                     throw WorkOSSessionError.temporarilyUnavailable
                 }
@@ -442,13 +412,8 @@ struct SessionManagerTests {
         )
         let manager = SessionManager(
             installation: InstallationClient(prepare: {}),
-            store: SessionStoreClient(
-                deleteCredentials: {},
-                deletePendingLogout: {},
+            store: sessionStore(
                 loadCredentials: { credentials },
-                loadPendingLogout: { nil },
-                replaceCredentials: { _ in },
-                replacePendingLogout: { _ in }
             ),
             workOS: .unavailable,
             now: { now },
@@ -469,14 +434,7 @@ struct SessionManagerTests {
     func featureFacingClientRestoresWithoutExposingCredentials() async {
         let manager = SessionManager(
             installation: InstallationClient(prepare: {}),
-            store: SessionStoreClient(
-                deleteCredentials: {},
-                deletePendingLogout: {},
-                loadCredentials: { nil },
-                loadPendingLogout: { nil },
-                replaceCredentials: { _ in },
-                replacePendingLogout: { _ in }
-            )
+            store: sessionStore()
         )
         let client = AuthenticationClient.sessionManager(manager)
 
@@ -504,11 +462,8 @@ struct SessionManagerTests {
         let providerCalls = Mutex(0)
         let manager = SessionManager(
             installation: InstallationClient(prepare: {}),
-            store: SessionStoreClient(
-                deleteCredentials: {},
-                deletePendingLogout: {},
+            store: sessionStore(
                 loadCredentials: { stored },
-                loadPendingLogout: { nil },
                 replaceCredentials: { _ in
                     let attempt = persistenceAttempts.withLock {
                         $0 += 1
@@ -517,15 +472,9 @@ struct SessionManagerTests {
                     if attempt == 1 {
                         throw TestFailure.secureStorage
                     }
-                },
-                replacePendingLogout: { _ in }
+                }
             ),
-            workOS: WorkOSSessionClient(
-                createAuthorizationRequest: { throw WorkOSSessionError.configuration },
-                exchangeAuthorizationCode: { _, _ in
-                    throw WorkOSSessionError.configuration
-                },
-                logoutURL: { _ in throw WorkOSSessionError.configuration },
+            workOS: workOS(
                 refresh: { _, _ in
                     providerCalls.withLock { $0 += 1 }
                     return replacement
@@ -570,22 +519,12 @@ struct SessionManagerTests {
         let writes = Mutex<[SessionCredentialRecord]>([])
         let manager = SessionManager(
             installation: InstallationClient(prepare: {}),
-            store: SessionStoreClient(
-                deleteCredentials: {},
-                deletePendingLogout: {},
-                loadCredentials: { nil },
-                loadPendingLogout: { nil },
+            store: sessionStore(
                 replaceCredentials: { credentials in
                     writes.withLock { $0.append(credentials) }
-                },
-                replacePendingLogout: { _ in }
+                }
             ),
-            workOS: WorkOSSessionClient(
-                createAuthorizationRequest: { throw WorkOSSessionError.configuration },
-                exchangeAuthorizationCode: { _, _ in
-                    throw WorkOSSessionError.configuration
-                },
-                logoutURL: { _ in throw WorkOSSessionError.configuration },
+            workOS: workOS(
                 refresh: { _, _ in
                     await gate.run()
                     return replacement
@@ -610,7 +549,152 @@ struct SessionManagerTests {
         let refreshStatus = await refresh.value
 
         expectNoDifference(logoutStatus, AuthenticationStatus.pendingLogout)
-        expectNoDifference(refreshStatus, AuthenticationStatus.signedOut)
+        expectNoDifference(refreshStatus, AuthenticationStatus.pendingLogout)
         expectNoDifference(writes.withLock { $0 }, [])
+    }
+
+    @Test
+    func refreshResultArrivingAfterNewSessionCannotReplaceIt() async throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let original = try #require(
+            SessionCredentialRecord(
+                accessToken: "original-access-secret",
+                refreshToken: "original-refresh-secret"
+            )
+        )
+        let established = try #require(
+            SessionCredentialRecord(
+                accessToken: "established-access-secret",
+                refreshToken: "established-refresh-secret"
+            )
+        )
+        let staleRefresh = try #require(
+            SessionCredentialRecord(
+                accessToken: "stale-access-secret",
+                refreshToken: "stale-refresh-secret"
+            )
+        )
+        let gate = RefreshGate()
+        let writes = Mutex<[SessionCredentialRecord]>([])
+        let manager = SessionManager(
+            installation: InstallationClient(prepare: {}),
+            store: sessionStore(
+                replaceCredentials: { credentials in
+                    writes.withLock { $0.append(credentials) }
+                }
+            ),
+            workOS: workOS(
+                refresh: { _, _ in
+                    await gate.run()
+                    return staleRefresh
+                }
+            ),
+            now: { now },
+            decodeAccessToken: { _ in
+                AccessTokenMetadata(
+                    expiration: now.addingTimeInterval(120),
+                    sessionID: "session-secret"
+                )
+            }
+        )
+        _ = await manager.establish(original)
+        let refresh = Task { await manager.refresh() }
+        await gate.waitUntilStarted()
+
+        let establishStatus = await manager.establish(established)
+        await gate.open()
+        let refreshStatus = await refresh.value
+
+        expectNoDifference(establishStatus, AuthenticationStatus.authenticated)
+        expectNoDifference(refreshStatus, AuthenticationStatus.authenticated)
+        expectNoDifference(writes.withLock { $0 }, [original, established])
+    }
+
+    @Test
+    func pendingLogoutBlocksRefreshWhenCredentialDeletionFails() async throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let credentials = try #require(
+            SessionCredentialRecord(
+                accessToken: "access-secret",
+                refreshToken: "refresh-secret"
+            )
+        )
+        let replacement = try #require(
+            SessionCredentialRecord(
+                accessToken: "replacement-access-secret",
+                refreshToken: "replacement-refresh-secret"
+            )
+        )
+        let pendingLogout = Mutex<PendingLogout?>(nil)
+        let providerCalls = Mutex(0)
+        let manager = SessionManager(
+            installation: InstallationClient(prepare: {}),
+            store: sessionStore(
+                deleteCredentials: { throw TestFailure.secureStorage },
+                loadPendingLogout: { pendingLogout.withLock { $0 } },
+                replacePendingLogout: { pending in
+                    pendingLogout.withLock { $0 = pending }
+                }
+            ),
+            workOS: workOS(
+                refresh: { _, _ in
+                    providerCalls.withLock { $0 += 1 }
+                    return replacement
+                }
+            ),
+            now: { now },
+            decodeAccessToken: { _ in
+                AccessTokenMetadata(
+                    expiration: now.addingTimeInterval(120),
+                    sessionID: "session-secret"
+                )
+            }
+        )
+        _ = await manager.establish(credentials)
+
+        let logoutStatus = await manager.beginLogout()
+        let refreshStatus = await manager.refresh()
+
+        expectNoDifference(logoutStatus, AuthenticationStatus.secureStorageFailure)
+        expectNoDifference(refreshStatus, AuthenticationStatus.pendingLogout)
+        expectNoDifference(providerCalls.withLock { $0 }, 0)
+    }
+
+    @Test
+    func failedSignInPersistenceRecordsPendingLogoutWithoutPublishingCredentials() async throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let credentials = try #require(
+            SessionCredentialRecord(
+                accessToken: "access-secret",
+                refreshToken: "refresh-secret"
+            )
+        )
+        let pendingLogouts = Mutex<[PendingLogout]>([])
+        let manager = SessionManager(
+            installation: InstallationClient(prepare: {}),
+            store: sessionStore(
+                replaceCredentials: { _ in throw TestFailure.secureStorage },
+                replacePendingLogout: { pendingLogout in
+                    pendingLogouts.withLock { $0.append(pendingLogout) }
+                }
+            ),
+            now: { now },
+            decodeAccessToken: { _ in
+                AccessTokenMetadata(
+                    expiration: now.addingTimeInterval(120),
+                    sessionID: "new-session-secret"
+                )
+            }
+        )
+
+        let establishStatus = await manager.establish(credentials)
+        let refreshStatus = await manager.refresh()
+
+        expectNoDifference(establishStatus, AuthenticationStatus.secureStorageFailure)
+        expectNoDifference(
+            pendingLogouts.withLock { $0 },
+            [PendingLogout(sessionID: "new-session-secret")]
+        )
+        expectNoDifference(refreshStatus, AuthenticationStatus.pendingLogout)
     }
 }

@@ -130,6 +130,7 @@ actor SessionManager {
     private var credentials: SessionCredentialRecord?
     private var credentialGeneration = 0
     private var inFlightRefresh: InFlightRefresh?
+    private var isPendingLogout = false
     private var nextRefreshID = 0
     private var pendingPersistence: SessionCredentialRecord?
 
@@ -154,8 +155,11 @@ actor SessionManager {
         do {
             try installation.prepare()
             if try store.loadPendingLogout() != nil {
+                isPendingLogout = true
+                credentials = nil
                 return .pendingLogout
             }
+            isPendingLogout = false
             storedCredentials = try store.loadCredentials()
         } catch {
             return .secureStorageFailure
@@ -179,17 +183,33 @@ actor SessionManager {
         else {
             return .configurationFailure
         }
+        guard !isPendingLogout else { return .pendingLogout }
+
+        credentialGeneration += 1
+        inFlightRefresh?.task.cancel()
+        inFlightRefresh = nil
+        pendingPersistence = nil
 
         do {
             try store.replaceCredentials(credentials)
             self.credentials = credentials
             return .authenticated
         } catch {
+            self.credentials = nil
+            do {
+                try store.replacePendingLogout(
+                    PendingLogout(sessionID: metadata.sessionID)
+                )
+                isPendingLogout = true
+            } catch {
+                isPendingLogout = false
+            }
             return .secureStorageFailure
         }
     }
 
     func refresh() async -> AuthenticationStatus {
+        guard !isPendingLogout else { return .pendingLogout }
         if let pendingPersistence {
             do {
                 try store.replaceCredentials(pendingPersistence)
@@ -302,8 +322,9 @@ actor SessionManager {
                     PendingLogout(sessionID: metadata.sessionID)
                 )
             }
-            try store.deleteCredentials()
+            isPendingLogout = true
             credentials = nil
+            try store.deleteCredentials()
             return .pendingLogout
         } catch {
             return .secureStorageFailure
@@ -311,7 +332,8 @@ actor SessionManager {
     }
 
     private var currentStatus: AuthenticationStatus {
-        credentials == nil ? .signedOut : .temporarilyUnavailable
+        if isPendingLogout { return .pendingLogout }
+        return credentials == nil ? .signedOut : .authenticated
     }
 }
 
