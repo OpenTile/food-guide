@@ -5,6 +5,7 @@ import Security
 /// Loads and saves the bearer token used to unlock the food log.
 @DependencyClient
 nonisolated struct TokenStorageClient {
+    var delete: @Sendable () throws -> Void
     var load: @Sendable () throws -> BearerToken?
     var save: @Sendable (_ token: BearerToken) throws -> Void
 }
@@ -12,6 +13,7 @@ nonisolated struct TokenStorageClient {
 extension TokenStorageClient: DependencyKey {
     static var liveValue: Self {
         Self(
+            delete: { try KeychainTokenStore.delete() },
             load: { try KeychainTokenStore.load() },
             save: { try KeychainTokenStore.save($0) }
         )
@@ -20,6 +22,13 @@ extension TokenStorageClient: DependencyKey {
 
 private nonisolated enum KeychainTokenStore {
     private static let account = "bearer-token"
+
+    static func delete() throws {
+        let status = SecItemDelete(baseQuery as CFDictionary)
+        guard status == errSecSuccess || status == errSecItemNotFound else {
+            throw KeychainError(status: status)
+        }
+    }
 
     static func load() throws -> BearerToken? {
         var query = baseQuery
