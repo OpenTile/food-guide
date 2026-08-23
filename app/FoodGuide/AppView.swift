@@ -17,11 +17,54 @@ struct AppView: View {
 
             case .onboarding:
                 onboarding
+
+            case .signedOut:
+                signedOut
             }
         }
         .task {
             await store.send(.task).finish()
         }
+    }
+
+    private var signedOut: some View {
+        VStack(spacing: 24) {
+            Spacer()
+
+            Image(systemName: "fork.knife")
+                .font(.system(size: 52))
+                .foregroundStyle(.tint)
+
+            VStack(spacing: 8) {
+                Text("Food Guide")
+                    .font(.title.bold())
+                Text(
+                    "Accept your invitation in your browser, then reopen Food Guide and sign in."
+                )
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+            }
+
+            if let errorMessage = store.errorMessage {
+                Text(errorMessage)
+                    .foregroundStyle(.red)
+                    .font(.footnote)
+                    .multilineTextAlignment(.center)
+            }
+
+            Button("Sign in") {
+                store.send(.signInButtonTapped)
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(store.isSigningIn)
+
+            if store.isSigningIn {
+                ProgressView()
+            }
+
+            Spacer()
+        }
+        .padding()
     }
 
     private var onboarding: some View {

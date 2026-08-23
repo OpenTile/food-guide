@@ -61,6 +61,9 @@ nonisolated struct AuthenticationSessionCallbackMatcher: Sendable {
 
         return scheme.caseInsensitiveCompare(expectedScheme) == .orderedSame
             && host.caseInsensitiveCompare(expectedHost) == .orderedSame
+            && url.port == expectedURL.port
+            && url.user == expectedURL.user
+            && url.password == expectedURL.password
             && url.path == expectedURL.path
     }
 }

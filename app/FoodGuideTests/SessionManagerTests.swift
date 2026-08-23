@@ -65,15 +65,22 @@ struct SessionManagerTests {
     }
 
     private func workOS(
+        createAuthorizationRequest: @escaping @Sendable () throws -> WorkOSAuthorizationRequest = {
+            throw WorkOSSessionError.configuration
+        },
+        exchangeAuthorizationCode: @escaping @Sendable (
+            String,
+            String
+        ) async throws -> SessionCredentialRecord = { _, _ in
+            throw WorkOSSessionError.configuration
+        },
         refresh: @escaping @Sendable (String, UUID) async throws -> SessionCredentialRecord = {
             _, _ in throw WorkOSSessionError.configuration
         }
     ) -> WorkOSSessionClient {
         WorkOSSessionClient(
-            createAuthorizationRequest: { throw WorkOSSessionError.configuration },
-            exchangeAuthorizationCode: { _, _ in
-                throw WorkOSSessionError.configuration
-            },
+            createAuthorizationRequest: createAuthorizationRequest,
+            exchangeAuthorizationCode: exchangeAuthorizationCode,
             logout: { _ in throw WorkOSSessionError.configuration },
             refresh: refresh
         )
@@ -720,6 +727,325 @@ struct SessionManagerTests {
     }
 
     @Test
+    func signInPersistsTheCompletePairBeforePublishingAuthentication() async throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let callbackURL = try #require(
+            URL(
+                string: "https://food-guide-staging.example.com/auth/callback"
+                    + "?code=authorization-secret&state=state-secret"
+            )
+        )
+        let matcher = AuthenticationSessionCallbackMatcher(
+            expectedURL: try #require(
+                URL(string: "https://food-guide-staging.example.com/auth/callback")
+            )
+        )
+        let credentials = try #require(
+            SessionCredentialRecord(
+                accessToken: "access-secret",
+                refreshToken: "refresh-secret"
+            )
+        )
+        let events = Mutex<[String]>([])
+        let manager = SessionManager(
+            installation: InstallationClient(prepare: {}),
+            store: sessionStore(
+                replaceCredentials: { replacement in
+                    expectNoDifference(replacement, credentials)
+                    events.withLock { $0.append("persist") }
+                }
+            ),
+            browser: AuthenticationBrowserClient(
+                authenticate: { authorizationURL, callbackMatcher in
+                    expectNoDifference(
+                        authorizationURL,
+                        URL(string: "https://api.workos.com/user_management/authorize")
+                    )
+                    #expect(callbackMatcher.matches(callbackURL))
+                    events.withLock { $0.append("browser") }
+                    return callbackURL
+                }
+            ),
+            workOS: workOS(
+                createAuthorizationRequest: {
+                    WorkOSAuthorizationRequest(
+                        authorizationURL: try #require(
+                            URL(
+                                string: "https://api.workos.com/user_management/authorize"
+                            )
+                        ),
+                        callbackMatcher: matcher,
+                        codeVerifier: "verifier-secret",
+                        state: "state-secret"
+                    )
+                },
+                exchangeAuthorizationCode: { code, verifier in
+                    expectNoDifference(code, "authorization-secret")
+                    expectNoDifference(verifier, "verifier-secret")
+                    events.withLock { $0.append("exchange") }
+                    return credentials
+                }
+            ),
+            now: { now },
+            decodeAccessToken: { _ in
+                AccessTokenMetadata(
+                    expiration: now.addingTimeInterval(120),
+                    sessionID: "session-secret"
+                )
+            }
+        )
+        let client = AuthenticationClient.sessionManager(manager)
+        let restorationStatus = await client.restore()
+        expectNoDifference(restorationStatus, AuthenticationStatus.signedOut)
+
+        let result = await client.signIn()
+
+        expectNoDifference(result, AuthenticationSignInResult.authenticated)
+        expectNoDifference(events.withLock { $0 }, ["browser", "exchange", "persist"])
+    }
+
+    @Test
+    func signInRejectsDuplicateCodeParametersBeforeExchange() async throws {
+        let callbackURL = try #require(
+            URL(
+                string: "https://food-guide-staging.example.com/auth/callback"
+                    + "?code=authorization-secret&code&state=state-secret"
+            )
+        )
+        let matcher = AuthenticationSessionCallbackMatcher(
+            expectedURL: try #require(
+                URL(string: "https://food-guide-staging.example.com/auth/callback")
+            )
+        )
+        let exchangeCalls = Mutex(0)
+        let manager = SessionManager(
+            installation: InstallationClient(prepare: {}),
+            store: sessionStore(),
+            browser: AuthenticationBrowserClient(
+                authenticate: { _, _ in callbackURL }
+            ),
+            workOS: workOS(
+                createAuthorizationRequest: {
+                    WorkOSAuthorizationRequest(
+                        authorizationURL: try #require(
+                            URL(
+                                string: "https://api.workos.com/user_management/authorize"
+                            )
+                        ),
+                        callbackMatcher: matcher,
+                        codeVerifier: "verifier-secret",
+                        state: "state-secret"
+                    )
+                },
+                exchangeAuthorizationCode: { _, _ in
+                    exchangeCalls.withLock { $0 += 1 }
+                    throw WorkOSSessionError.configuration
+                }
+            )
+        )
+        let client = AuthenticationClient.sessionManager(manager)
+        let restorationStatus = await client.restore()
+        expectNoDifference(restorationStatus, AuthenticationStatus.signedOut)
+
+        let result = await client.signIn()
+
+        expectNoDifference(result, AuthenticationSignInResult.failed)
+        expectNoDifference(exchangeCalls.withLock { $0 }, 0)
+    }
+
+    @Test(
+        arguments: [
+            "http://food-guide-staging.example.com/auth/callback?code=code&state=state",
+            "https://other.example.com/auth/callback?code=code&state=state",
+            "https://food-guide-staging.example.com:8443/auth/callback?code=code&state=state",
+            "https://food-guide-staging.example.com/auth/other?code=code&state=state",
+            "https://food-guide-staging.example.com/auth/callback?state=state",
+            "https://food-guide-staging.example.com/auth/callback?code=code",
+            "https://food-guide-staging.example.com/auth/callback?code=&state=state",
+            "https://food-guide-staging.example.com/auth/callback?code=code&state=other",
+            "https://food-guide-staging.example.com/auth/callback?code=one&code=two&state=state",
+            "https://food-guide-staging.example.com/auth/callback?code=code&state=one&state=two",
+            "https://food-guide-staging.example.com/auth/callback?error=access_denied&state=state",
+            "https://food-guide-staging.example.com/auth/callback?code=code&state=state#fragment",
+        ]
+    )
+    func signInRejectsMalformedOrMismatchedCallback(_ callback: String) async throws {
+        let callbackURL = try #require(URL(string: callback))
+        let matcher = AuthenticationSessionCallbackMatcher(
+            expectedURL: try #require(
+                URL(string: "https://food-guide-staging.example.com/auth/callback")
+            )
+        )
+        let exchangeCalls = Mutex(0)
+        let manager = SessionManager(
+            installation: InstallationClient(prepare: {}),
+            store: sessionStore(),
+            browser: AuthenticationBrowserClient(
+                authenticate: { _, _ in callbackURL }
+            ),
+            workOS: workOS(
+                createAuthorizationRequest: {
+                    WorkOSAuthorizationRequest(
+                        authorizationURL: try #require(
+                            URL(
+                                string: "https://api.workos.com/user_management/authorize"
+                            )
+                        ),
+                        callbackMatcher: matcher,
+                        codeVerifier: "verifier-secret",
+                        state: "state"
+                    )
+                },
+                exchangeAuthorizationCode: { _, _ in
+                    exchangeCalls.withLock { $0 += 1 }
+                    throw WorkOSSessionError.configuration
+                }
+            )
+        )
+        let client = AuthenticationClient.sessionManager(manager)
+        let restorationStatus = await client.restore()
+        expectNoDifference(restorationStatus, AuthenticationStatus.signedOut)
+
+        let result = await client.signIn()
+
+        expectNoDifference(result, AuthenticationSignInResult.failed)
+        expectNoDifference(exchangeCalls.withLock { $0 }, 0)
+    }
+
+    @Test
+    func cancelledSignInReturnsSignedOutAndTheNextAttemptUsesFreshMaterial() async throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let callbackBase = try #require(
+            URL(string: "https://food-guide-staging.example.com/auth/callback")
+        )
+        let matcher = AuthenticationSessionCallbackMatcher(expectedURL: callbackBase)
+        let browserCalls = Mutex(0)
+        let requestCalls = Mutex(0)
+        let credentials = try #require(
+            SessionCredentialRecord(
+                accessToken: "access-secret",
+                refreshToken: "refresh-secret"
+            )
+        )
+        let manager = SessionManager(
+            installation: InstallationClient(prepare: {}),
+            store: sessionStore(),
+            browser: AuthenticationBrowserClient(
+                authenticate: { _, _ in
+                    let call = browserCalls.withLock {
+                        $0 += 1
+                        return $0
+                    }
+                    if call == 1 {
+                        throw CancellationError()
+                    }
+                    return try #require(
+                        URL(
+                            string: callbackBase.absoluteString
+                                + "?code=authorization-secret&state=state-2"
+                        )
+                    )
+                }
+            ),
+            workOS: workOS(
+                createAuthorizationRequest: {
+                    let call = requestCalls.withLock {
+                        $0 += 1
+                        return $0
+                    }
+                    return WorkOSAuthorizationRequest(
+                        authorizationURL: try #require(
+                            URL(
+                                string: "https://api.workos.com/user_management/authorize"
+                            )
+                        ),
+                        callbackMatcher: matcher,
+                        codeVerifier: "verifier-\(call)",
+                        state: "state-\(call)"
+                    )
+                },
+                exchangeAuthorizationCode: { code, verifier in
+                    expectNoDifference(code, "authorization-secret")
+                    expectNoDifference(verifier, "verifier-2")
+                    return credentials
+                }
+            ),
+            now: { now },
+            decodeAccessToken: { _ in
+                AccessTokenMetadata(
+                    expiration: now.addingTimeInterval(120),
+                    sessionID: "session-secret"
+                )
+            }
+        )
+        let client = AuthenticationClient.sessionManager(manager)
+        let restorationStatus = await client.restore()
+        expectNoDifference(restorationStatus, AuthenticationStatus.signedOut)
+
+        let cancelled = await client.signIn()
+        let authenticated = await client.signIn()
+
+        expectNoDifference(cancelled, AuthenticationSignInResult.cancelled)
+        expectNoDifference(authenticated, AuthenticationSignInResult.authenticated)
+        expectNoDifference(requestCalls.withLock { $0 }, 2)
+        expectNoDifference(browserCalls.withLock { $0 }, 2)
+    }
+
+    @Test
+    func exchangeFailureLeavesTheSessionSignedOut() async throws {
+        let callbackBase = try #require(
+            URL(string: "https://food-guide-staging.example.com/auth/callback")
+        )
+        let matcher = AuthenticationSessionCallbackMatcher(expectedURL: callbackBase)
+        let persistenceCalls = Mutex(0)
+        let manager = SessionManager(
+            installation: InstallationClient(prepare: {}),
+            store: sessionStore(
+                replaceCredentials: { _ in
+                    persistenceCalls.withLock { $0 += 1 }
+                }
+            ),
+            browser: AuthenticationBrowserClient(
+                authenticate: { _, _ in
+                    try #require(
+                        URL(
+                            string: callbackBase.absoluteString
+                                + "?code=authorization-secret&state=state-secret"
+                        )
+                    )
+                }
+            ),
+            workOS: workOS(
+                createAuthorizationRequest: {
+                    WorkOSAuthorizationRequest(
+                        authorizationURL: try #require(
+                            URL(
+                                string: "https://api.workos.com/user_management/authorize"
+                            )
+                        ),
+                        callbackMatcher: matcher,
+                        codeVerifier: "verifier-secret",
+                        state: "state-secret"
+                    )
+                },
+                exchangeAuthorizationCode: { _, _ in
+                    throw WorkOSSessionError.temporarilyUnavailable
+                }
+            )
+        )
+        let client = AuthenticationClient.sessionManager(manager)
+        let restorationStatus = await client.restore()
+        expectNoDifference(restorationStatus, AuthenticationStatus.signedOut)
+
+        let result = await client.signIn()
+        let status = await client.refresh()
+
+        expectNoDifference(result, AuthenticationSignInResult.failed)
+        expectNoDifference(status, AuthenticationStatus.signedOut)
+        expectNoDifference(persistenceCalls.withLock { $0 }, 0)
+    }
+
+    @Test
     func failedRefreshPersistenceRetriesTheNewPairWithoutRefreshingAgain() async throws {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         let stored = try #require(
@@ -1079,8 +1405,19 @@ struct SessionManagerTests {
     }
 
     @Test
-    func failedSignInPersistenceRecordsPendingLogoutWithoutPublishingCredentials() async throws {
+    func failedSignInPersistenceCleansUpWithoutPublishingCredentials() async throws {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let callbackURL = try #require(
+            URL(
+                string: "https://food-guide-staging.example.com/auth/callback"
+                    + "?code=authorization-secret&state=state-secret"
+            )
+        )
+        let matcher = AuthenticationSessionCallbackMatcher(
+            expectedURL: try #require(
+                URL(string: "https://food-guide-staging.example.com/auth/callback")
+            )
+        )
         let credentials = try #require(
             SessionCredentialRecord(
                 accessToken: "access-secret",
@@ -1088,13 +1425,39 @@ struct SessionManagerTests {
             )
         )
         let pendingLogouts = Mutex<[PendingLogout]>([])
+        let events = Mutex<[String]>([])
         let manager = SessionManager(
             installation: InstallationClient(prepare: {}),
             store: sessionStore(
-                replaceCredentials: { _ in throw TestFailure.secureStorage },
+                deleteCredentials: {
+                    events.withLock { $0.append("delete-credentials") }
+                },
+                replaceCredentials: { _ in
+                    events.withLock { $0.append("persist-credentials") }
+                    throw TestFailure.secureStorage
+                },
                 replacePendingLogout: { pendingLogout in
+                    events.withLock { $0.append("persist-pending-logout") }
                     pendingLogouts.withLock { $0.append(pendingLogout) }
                 }
+            ),
+            browser: AuthenticationBrowserClient(
+                authenticate: { _, _ in callbackURL }
+            ),
+            workOS: workOS(
+                createAuthorizationRequest: {
+                    WorkOSAuthorizationRequest(
+                        authorizationURL: try #require(
+                            URL(
+                                string: "https://api.workos.com/user_management/authorize"
+                            )
+                        ),
+                        callbackMatcher: matcher,
+                        codeVerifier: "verifier-secret",
+                        state: "state-secret"
+                    )
+                },
+                exchangeAuthorizationCode: { _, _ in credentials }
             ),
             now: { now },
             decodeAccessToken: { _ in
@@ -1104,15 +1467,20 @@ struct SessionManagerTests {
                 )
             }
         )
+        let client = AuthenticationClient.sessionManager(manager)
+        let restorationStatus = await client.restore()
+        expectNoDifference(restorationStatus, AuthenticationStatus.signedOut)
 
-        let establishStatus = await manager.establish(credentials)
-        let refreshStatus = await manager.refresh()
+        let signInResult = await client.signIn()
 
-        expectNoDifference(establishStatus, AuthenticationStatus.secureStorageFailure)
+        expectNoDifference(signInResult, AuthenticationSignInResult.failed)
+        expectNoDifference(
+            events.withLock { $0 },
+            ["persist-credentials", "persist-pending-logout", "delete-credentials"]
+        )
         expectNoDifference(
             pendingLogouts.withLock { $0 },
             [PendingLogout(sessionID: "new-session-secret")]
         )
-        expectNoDifference(refreshStatus, AuthenticationStatus.pendingLogout)
     }
 }

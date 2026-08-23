@@ -118,6 +118,7 @@ actor SessionManager {
     private enum LifecycleState {
         case unrestored
         case restoring
+        case signingIn
         case signedOut
         case credentials(SessionCredentialRecord)
         case pendingPersistence(SessionCredentialRecord)
@@ -140,6 +141,7 @@ actor SessionManager {
 
     private let installation: InstallationClient
     private let store: SessionStoreClient
+    private let browser: AuthenticationBrowserClient
     private let workOS: WorkOSSessionClient
     private let now: @Sendable () -> Date
     private let uuid: @Sendable () -> UUID
@@ -154,6 +156,7 @@ actor SessionManager {
     init(
         installation: InstallationClient,
         store: SessionStoreClient,
+        browser: AuthenticationBrowserClient = .unavailable,
         workOS: WorkOSSessionClient = .unavailable,
         now: @escaping @Sendable () -> Date = Date.init,
         uuid: @escaping @Sendable () -> UUID = UUID.init,
@@ -161,6 +164,7 @@ actor SessionManager {
     ) {
         self.installation = installation
         self.store = store
+        self.browser = browser
         self.workOS = workOS
         self.now = now
         self.uuid = uuid
@@ -196,7 +200,8 @@ actor SessionManager {
             return finishPendingLogoutCredentialDeletion()
         case .pendingLogoutReady:
             return .pendingLogout
-        case .credentials, .restoring, .secureStorageFailure, .signedOut, .unrestored:
+        case .credentials, .restoring, .secureStorageFailure, .signedOut, .signingIn,
+             .unrestored:
             break
         }
 
@@ -245,7 +250,7 @@ actor SessionManager {
         case .pendingLogoutNeedsCredentialDeletion, .terminalCleanup:
             return .secureStorageFailure
         case .credentials, .pendingPersistence, .restoring, .secureStorageFailure, .signedOut,
-             .unrestored:
+             .signingIn, .unrestored:
             break
         }
 
@@ -263,10 +268,42 @@ actor SessionManager {
                     PendingLogout(sessionID: metadata.sessionID)
                 )
                 state = .pendingLogoutNeedsCredentialDeletion
+                _ = finishPendingLogoutCredentialDeletion()
             } catch {
                 state = .secureStorageFailure
             }
             return .secureStorageFailure
+        }
+    }
+
+    func signIn() async -> AuthenticationSignInResult {
+        guard case .signedOut = state else { return .failed }
+        state = .signingIn
+
+        do {
+            let request = try workOS.createAuthorizationRequest()
+            let callbackURL = try await browser.authenticate(
+                request.authorizationURL,
+                request.callbackMatcher
+            )
+            guard case .signingIn = state else { return .failed }
+            let code = try Self.authorizationCode(
+                from: callbackURL,
+                request: request
+            )
+            let credentials = try await workOS.exchangeAuthorizationCode(
+                code,
+                request.codeVerifier
+            )
+            guard case .signingIn = state else { return .failed }
+            let status = establish(credentials)
+            return status == .authenticated ? .authenticated : .failed
+        } catch is CancellationError {
+            resetSignInIfNeeded()
+            return .cancelled
+        } catch {
+            resetSignInIfNeeded()
+            return .failed
         }
     }
 
@@ -297,7 +334,7 @@ actor SessionManager {
             }
         case let .credentials(storedCredentials):
             credentials = storedCredentials
-        case .restoring, .unrestored:
+        case .restoring, .signingIn, .unrestored:
             return .restoring
         case .secureStorageFailure:
             return .secureStorageFailure
@@ -393,7 +430,7 @@ actor SessionManager {
         case .pendingLogoutReady:
             return .pendingLogout
         case .credentials, .pendingPersistence, .restoring, .secureStorageFailure, .signedOut,
-             .unrestored:
+             .signingIn, .unrestored:
             break
         }
 
@@ -435,7 +472,7 @@ actor SessionManager {
         case let .credentials(credentials), let .pendingPersistence(credentials):
             return credentials
         case .pendingLogoutNeedsCredentialDeletion, .pendingLogoutReady, .restoring,
-             .secureStorageFailure, .signedOut, .terminalCleanup, .unrestored:
+             .secureStorageFailure, .signedOut, .signingIn, .terminalCleanup, .unrestored:
             return nil
         }
     }
@@ -446,7 +483,7 @@ actor SessionManager {
             return .authenticated
         case .pendingLogoutReady:
             return .pendingLogout
-        case .restoring, .unrestored:
+        case .restoring, .signingIn, .unrestored:
             return .restoring
         case .signedOut:
             return .signedOut
@@ -476,6 +513,47 @@ actor SessionManager {
         } catch {
             return .secureStorageFailure
         }
+    }
+
+    private func resetSignInIfNeeded() {
+        guard case .signingIn = state else { return }
+        state = .signedOut
+    }
+
+    private nonisolated static func authorizationCode(
+        from callbackURL: URL,
+        request: WorkOSAuthorizationRequest
+    ) throws -> String {
+        guard
+            request.callbackMatcher.matches(callbackURL),
+            callbackURL.fragment == nil,
+            let queryItems = URLComponents(
+                url: callbackURL,
+                resolvingAgainstBaseURL: false
+            )?.queryItems,
+            queryItems.contains(where: { $0.name == "error" }) == false,
+            let code = singleQueryValue(named: "code", in: queryItems),
+            let state = singleQueryValue(named: "state", in: queryItems),
+            state == request.state
+        else {
+            throw WorkOSSessionError.configuration
+        }
+        return code
+    }
+
+    private nonisolated static func singleQueryValue(
+        named name: String,
+        in queryItems: [URLQueryItem]
+    ) -> String? {
+        let matchingItems = queryItems.filter { $0.name == name }
+        guard
+            matchingItems.count == 1,
+            let value = matchingItems[0].value,
+            !value.isEmpty
+        else {
+            return nil
+        }
+        return value
     }
 }
 

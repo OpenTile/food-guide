@@ -8,6 +8,7 @@ nonisolated struct WorkOSAuthorizationRequest:
     Sendable
 {
     let authorizationURL: URL
+    let callbackMatcher: AuthenticationSessionCallbackMatcher
     let codeVerifier: String
     let state: String
 
@@ -56,6 +57,7 @@ extension WorkOSSessionClient {
                     )
                     return WorkOSAuthorizationRequest(
                         authorizationURL: request.url,
+                        callbackMatcher: configuration.authenticationSessionCallbackMatcher,
                         codeVerifier: request.codeVerifier,
                         state: request.state
                     )
@@ -78,6 +80,8 @@ extension WorkOSSessionClient {
                         throw WorkOSSessionError.configuration
                     }
                     return credentials
+                } catch is CancellationError {
+                    throw CancellationError()
                 } catch let error as WorkOSSessionError {
                     throw error
                 } catch {

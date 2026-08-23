@@ -78,110 +78,145 @@ struct BearerTokenTests {
 
 @MainActor
 struct AppFeatureTests {
-    enum TestFailure: Error {
-        case storageFailure
-        case unexpectedToken
-    }
-
     @Test
-    func firstLaunchWithoutStoredTokenRequiresOnboarding() async {
-        let store = TestStore(initialState: AppFeature.State()) {
-            AppFeature()
-        } withDependencies: {
-            $0[TokenStorageClient.self].load = { nil }
-        }
-
-        await store.send(.task)
-        await store.receive(\.storedTokenMissing) {
-            $0.screen = .onboarding
-        }
-    }
-
-    @Test
-    func storageReadFailureShowsOnboardingError() async {
-        let store = TestStore(initialState: AppFeature.State()) {
-            AppFeature()
-        } withDependencies: {
-            $0[TokenStorageClient.self].load = {
-                throw TestFailure.storageFailure
+    func signInPublishesAuthenticatedStateAfterTheSessionManagerFinishes() async throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let callbackURL = try #require(
+            URL(
+                string: "https://food-guide-staging.example.com/auth/callback"
+                    + "?code=authorization-secret&state=state-secret"
+            )
+        )
+        let matcher = AuthenticationSessionCallbackMatcher(
+            expectedURL: try #require(
+                URL(string: "https://food-guide-staging.example.com/auth/callback")
+            )
+        )
+        let credentials = try #require(
+            SessionCredentialRecord(
+                accessToken: "access-secret",
+                refreshToken: "refresh-secret"
+            )
+        )
+        let manager = SessionManager(
+            installation: InstallationClient(prepare: {}),
+            store: SessionStoreClient(
+                deleteCredentials: {},
+                deletePendingLogout: {},
+                loadCredentials: { nil },
+                loadPendingLogout: { nil },
+                replaceCredentials: { _ in },
+                replacePendingLogout: { _ in }
+            ),
+            browser: AuthenticationBrowserClient(
+                authenticate: { _, _ in callbackURL }
+            ),
+            workOS: WorkOSSessionClient(
+                createAuthorizationRequest: {
+                    WorkOSAuthorizationRequest(
+                        authorizationURL: try #require(
+                            URL(
+                                string: "https://api.workos.com/user_management/authorize"
+                            )
+                        ),
+                        callbackMatcher: matcher,
+                        codeVerifier: "verifier-secret",
+                        state: "state-secret"
+                    )
+                },
+                exchangeAuthorizationCode: { _, _ in credentials },
+                logout: { _ in },
+                refresh: { _, _ in credentials }
+            ),
+            now: { now },
+            decodeAccessToken: { _ in
+                AccessTokenMetadata(
+                    expiration: now.addingTimeInterval(120),
+                    sessionID: "session-secret"
+                )
             }
-        }
-
-        await store.send(.task)
-        await store.receive(\.tokenLoadFailed) {
-            $0.errorMessage = "Couldn’t read the saved token. Enter it again."
-            $0.screen = .onboarding
-        }
-    }
-
-    @Test
-    func subsequentLaunchWithStoredTokenShowsMainScreen() async throws {
-        let token = try #require(BearerToken("test-token"))
-        let store = TestStore(initialState: AppFeature.State()) {
+        )
+        let restorationStatus = await manager.restore()
+        expectNoDifference(restorationStatus, AuthenticationStatus.signedOut)
+        var state = AppFeature.State()
+        state.screen = .signedOut
+        let store = TestStore(initialState: state) {
             AppFeature()
         } withDependencies: {
-            $0[TokenStorageClient.self].load = { token }
+            $0[AuthenticationClient.self] = .sessionManager(manager)
         }
 
-        await store.send(.task)
-        await store.receive(\.storedTokenFound) {
+        await store.send(.signInButtonTapped) {
+            $0.isSigningIn = true
+        }
+        await store.receive(\.signInFinished) {
+            $0.isSigningIn = false
             $0.screen = .main
         }
     }
 
     @Test
-    func blankTokenCannotReachMainScreen() async {
-        var state = AppFeature.State()
-        state.screen = .onboarding
-        let store = TestStore(initialState: state) {
+    func restorationWithoutCredentialsShowsSignedOut() async {
+        let store = TestStore(initialState: AppFeature.State()) {
             AppFeature()
+        } withDependencies: {
+            $0[AuthenticationClient.self].restore = { .signedOut }
         }
 
-        await store.send(.tokenInputChanged(" \n")) {
-            $0.tokenInput = " \n"
+        await store.send(.task)
+        await store.receive(\.authenticationRestored) {
+            $0.screen = .signedOut
         }
-        await store.send(.continueButtonTapped)
     }
 
     @Test
-    func suppliedTokenIsStoredBeforeShowingMainScreen() async throws {
-        let expectedToken = try #require(BearerToken("test-token"))
-        var state = AppFeature.State()
-        state.screen = .onboarding
-        let store = TestStore(initialState: state) {
+    func restorationWithCredentialsShowsMain() async {
+        let store = TestStore(initialState: AppFeature.State()) {
             AppFeature()
         } withDependencies: {
-            $0[TokenStorageClient.self].save = { token in
-                guard token == expectedToken else { throw TestFailure.unexpectedToken }
-            }
+            $0[AuthenticationClient.self].restore = { .authenticated }
         }
 
-        await store.send(.tokenInputChanged(" test-token\n")) {
-            $0.tokenInput = " test-token\n"
-        }
-        await store.send(.continueButtonTapped)
-        await store.receive(\.tokenSaved) {
+        await store.send(.task)
+        await store.receive(\.authenticationRestored) {
             $0.screen = .main
-            $0.tokenInput = ""
         }
     }
 
     @Test
-    func storageFailureKeepsTokenOnOnboardingScreen() async {
+    func cancelledSignInReturnsSilentlyToSignedOut() async {
         var state = AppFeature.State()
-        state.screen = .onboarding
-        state.tokenInput = "test-token"
+        state.screen = .signedOut
         let store = TestStore(initialState: state) {
             AppFeature()
         } withDependencies: {
-            $0[TokenStorageClient.self].save = { _ in
-                throw TestFailure.storageFailure
-            }
+            $0[AuthenticationClient.self].signIn = { .cancelled }
         }
 
-        await store.send(.continueButtonTapped)
-        await store.receive(\.tokenSaveFailed) {
-            $0.errorMessage = "Couldn’t save the token securely. Try again."
+        await store.send(.signInButtonTapped) {
+            $0.isSigningIn = true
+        }
+        await store.receive(\.signInFinished) {
+            $0.isSigningIn = false
+        }
+    }
+
+    @Test
+    func failedSignInShowsRecoverableMessage() async {
+        var state = AppFeature.State()
+        state.screen = .signedOut
+        let store = TestStore(initialState: state) {
+            AppFeature()
+        } withDependencies: {
+            $0[AuthenticationClient.self].signIn = { .failed }
+        }
+
+        await store.send(.signInButtonTapped) {
+            $0.isSigningIn = true
+        }
+        await store.receive(\.signInFinished) {
+            $0.errorMessage = "Could not sign in. Try again."
+            $0.isSigningIn = false
         }
     }
 }

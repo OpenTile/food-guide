@@ -8,10 +8,12 @@ struct AppFeature {
             case launching
             case main
             case onboarding
+            case signedOut
         }
 
         var entries = EntriesFeature.State()
         var errorMessage: String?
+        var isSigningIn = false
         var screen = Screen.launching
         var tokenInput = ""
 
@@ -25,8 +27,11 @@ struct AppFeature {
     }
 
     enum Action {
+        case authenticationRestored(AuthenticationStatus)
         case continueButtonTapped
         case entries(EntriesFeature.Action)
+        case signInButtonTapped
+        case signInFinished(AuthenticationSignInResult)
         case storedTokenFound
         case storedTokenMissing
         case task
@@ -36,11 +41,25 @@ struct AppFeature {
         case tokenSaved
     }
 
+    @Dependency(AuthenticationClient.self) private var authentication
     @Dependency(TokenStorageClient.self) private var tokenStorage
 
     var body: some Reducer<State, Action> {
         Reduce { state, action in
             switch action {
+            case .authenticationRestored(let status):
+                state.errorMessage = nil
+                switch status {
+                case .authenticated:
+                    state.screen = .main
+                case .restoring:
+                    state.screen = .launching
+                case .configurationFailure, .pendingLogout, .secureStorageFailure, .signedOut,
+                     .temporarilyUnavailable:
+                    state.screen = .signedOut
+                }
+                return .none
+
             case .continueButtonTapped:
                 guard let token = state.bearerToken else { return .none }
                 return .run { [tokenStorage] send in
@@ -55,6 +74,31 @@ struct AppFeature {
             case .entries:
                 return .none
 
+            case .signInButtonTapped:
+                guard state.screen == .signedOut, !state.isSigningIn else {
+                    return .none
+                }
+                state.errorMessage = nil
+                state.isSigningIn = true
+                return .run { [authentication] send in
+                    await send(.signInFinished(authentication.signIn()))
+                }
+
+            case .signInFinished(let result):
+                state.isSigningIn = false
+                switch result {
+                case .authenticated:
+                    state.errorMessage = nil
+                    state.screen = .main
+                case .cancelled:
+                    state.errorMessage = nil
+                    state.screen = .signedOut
+                case .failed:
+                    state.errorMessage = "Could not sign in. Try again."
+                    state.screen = .signedOut
+                }
+                return .none
+
             case .storedTokenFound:
                 state.errorMessage = nil
                 state.screen = .main
@@ -67,16 +111,8 @@ struct AppFeature {
 
             case .task:
                 guard state.screen == .launching else { return .none }
-                return .run { [tokenStorage] send in
-                    do {
-                        if try tokenStorage.load() == nil {
-                            await send(.storedTokenMissing)
-                        } else {
-                            await send(.storedTokenFound)
-                        }
-                    } catch {
-                        await send(.tokenLoadFailed)
-                    }
+                return .run { [authentication] send in
+                    await send(.authenticationRestored(authentication.restore()))
                 }
 
             case .tokenInputChanged(let token):
