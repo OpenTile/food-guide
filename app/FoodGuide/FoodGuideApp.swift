@@ -9,6 +9,9 @@ struct FoodGuideApp: App {
 
     init() {
         _ = AppConfiguration.backendBaseURL
+        #if DEBUG
+        _ = AppConfiguration.stagingWorkOS
+        #endif
     }
 
     var body: some Scene {

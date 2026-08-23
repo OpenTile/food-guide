@@ -1,5 +1,5 @@
 {
-  "originHash" : "e7024a9cd3fa1c40fa4003b3b2b186c00ba720c787de8ba274caf8fc530677e8",
+  "originHash" : "60aa9aaebaa6278d5a6d6f88640beae629d15a375634c6e3386ffb3d3c95654a",
   "pins" : [
     {
       "identity" : "combine-schedulers",
@@ -116,6 +116,15 @@
       "state" : {
         "revision" : "79e4b74a295b6eb74a8b585e3a39d29e70c1dbd1",
         "version" : "603.0.2"
+      }
+    },
+    {
+      "identity" : "workos-ios",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/workos/workos-ios",
+      "state" : {
+        "revision" : "4451c8bd5c75e5f60813af009544a8e0b731afe2",
+        "version" : "0.5.0"
       }
     },
     {

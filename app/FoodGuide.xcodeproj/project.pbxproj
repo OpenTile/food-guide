@@ -8,6 +8,7 @@
 
 /* Begin PBXBuildFile section */
 		75D25E76301FC3AE00898E83 /* ComposableArchitecture in Frameworks */ = {isa = PBXBuildFile; productRef = 75D25E75301FC3AE00898E83 /* ComposableArchitecture */; };
+		F00000113040000000000001 /* WorkOS in Frameworks */ = {isa = PBXBuildFile; productRef = F00000123040000000000002 /* WorkOS */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -57,6 +58,7 @@
 			isa = PBXFrameworksBuildPhase;
 			files = (
 				75D25E76301FC3AE00898E83 /* ComposableArchitecture in Frameworks */,
+				F00000113040000000000001 /* WorkOS in Frameworks */,
 			);
 		};
 		755A8D6A301FC32900A6581A /* Frameworks */ = {
@@ -104,6 +106,7 @@
 			name = FoodGuide;
 			packageProductDependencies = (
 				75D25E75301FC3AE00898E83 /* ComposableArchitecture */,
+				F00000123040000000000002 /* WorkOS */,
 			);
 			productName = FoodGuide;
 			productReference = 755A8D60301FC32800A6581A /* FoodGuide.app */;
@@ -142,6 +145,11 @@
 				TargetAttributes = {
 					755A8D5F301FC32800A6581A = {
 						CreatedOnToolsVersion = 27.0;
+						SystemCapabilities = {
+							com.apple.SafariKeychain = {
+								enabled = 1;
+							};
+						};
 					};
 					755A8D6C301FC32900A6581A = {
 						CreatedOnToolsVersion = 27.0;
@@ -160,6 +168,7 @@
 			minimizedProjectReferenceProxies = 1;
 			packageReferences = (
 				75D25E74301FC3AE00898E83 /* XCRemoteSwiftPackageReference "swift-composable-architecture" */,
+				F00000133040000000000003 /* XCRemoteSwiftPackageReference "workos-ios" */,
 			);
 			preferredProjectObjectVersion = 77;
 			productRefGroup = 755A8D61301FC32800A6581A /* Products */;
@@ -333,6 +342,7 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGN_ENTITLEMENTS = FoodGuide/FoodGuideStaging.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
 				DEVELOPMENT_TEAM = UM3QPHF8E3;
@@ -466,6 +476,14 @@
 				minimumVersion = 1.26.1;
 			};
 		};
+		F00000133040000000000003 /* XCRemoteSwiftPackageReference "workos-ios" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/workos/workos-ios";
+			requirement = {
+				kind = exactVersion;
+				version = 0.5.0;
+			};
+		};
 /* End XCRemoteSwiftPackageReference section */
 
 /* Begin XCSwiftPackageProductDependency section */
@@ -473,6 +491,11 @@
 			isa = XCSwiftPackageProductDependency;
 			package = 75D25E74301FC3AE00898E83 /* XCRemoteSwiftPackageReference "swift-composable-architecture" */;
 			productName = ComposableArchitecture;
+		};
+		F00000123040000000000002 /* WorkOS */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = F00000133040000000000003 /* XCRemoteSwiftPackageReference "workos-ios" */;
+			productName = WorkOS;
 		};
 /* End XCSwiftPackageProductDependency section */
 	};
