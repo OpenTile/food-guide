@@ -1,7 +1,65 @@
 import ComposableArchitecture
 import CustomDump
+import Foundation
 import Testing
 @testable import FoodGuide
+
+struct WorkOSConfigurationTests {
+    @Test
+    func exposesTypedPublicConfiguration() throws {
+        let configuration = try WorkOSConfiguration(
+            clientID: "client_test",
+            callbackURL: "https://food-guide-staging.example.com/auth/callback",
+            issuerURL: "https://api.workos.com",
+            jwksURL: "https://api.workos.com/sso/jwks/client_test"
+        )
+
+        expectNoDifference(configuration.clientID, "client_test")
+        expectNoDifference(
+            configuration.callbackURL,
+            URL(string: "https://food-guide-staging.example.com/auth/callback")
+        )
+        expectNoDifference(configuration.issuerURL, URL(string: "https://api.workos.com"))
+        expectNoDifference(
+            configuration.jwksURL,
+            URL(string: "https://api.workos.com/sso/jwks/client_test")
+        )
+    }
+
+    @Test
+    func callbackMatchesOnlyTheConfiguredHTTPSLocation() throws {
+        let configuration = try WorkOSConfiguration(
+            clientID: "client_test",
+            callbackURL: "https://food-guide-staging.example.com/auth/callback",
+            issuerURL: "https://api.workos.com",
+            jwksURL: "https://api.workos.com/sso/jwks/client_test"
+        )
+        let callback = configuration.authenticationSessionCallbackMatcher
+
+        #expect(
+            callback.matches(
+                URL(
+                    string: "https://food-guide-staging.example.com/auth/callback?code=test"
+                )!
+            )
+        )
+        #expect(
+            callback.matches(
+                URL(string: "http://food-guide-staging.example.com/auth/callback")!
+            ) == false
+        )
+        #expect(
+            callback.matches(
+                URL(string: "https://other.example.com/auth/callback")!
+            ) == false
+        )
+        #expect(
+            callback.matches(
+                URL(string: "https://food-guide-staging.example.com/auth/other")!
+            ) == false
+        )
+    }
+}
 
 struct BearerTokenTests {
     @Test

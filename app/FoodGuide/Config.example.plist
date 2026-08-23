@@ -6,5 +6,13 @@
 	<string>https://food-guide.example.com</string>
 	<key>StagingBackendBaseURL</key>
 	<string>https://food-guide-debug.example.com</string>
+	<key>StagingWorkOSCallbackURL</key>
+	<string>https://food-guide-staging.example.com/auth/callback</string>
+	<key>StagingWorkOSClientID</key>
+	<string>client_example</string>
+	<key>StagingWorkOSIssuerURL</key>
+	<string>https://api.workos.com</string>
+	<key>StagingWorkOSJWKSURL</key>
+	<string>https://api.workos.com/sso/jwks/client_example</string>
 </dict>
 </plist>
